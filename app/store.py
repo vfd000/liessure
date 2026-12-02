@@ -102,6 +102,11 @@ CREATE TABLE IF NOT EXISTS flashcards (
     reviews INTEGER NOT NULL DEFAULT 0, lapses INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS flashcards_due ON flashcards (user, due);
+CREATE TABLE IF NOT EXISTS lesson_notes (   -- a teacher's notes from one lesson, as pasted (italki.py)
+    id INTEGER PRIMARY KEY, user TEXT NOT NULL, source TEXT NOT NULL, lesson TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL, ts REAL NOT NULL, vocab INTEGER NOT NULL DEFAULT 0, concepts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS lesson_notes_user ON lesson_notes (user, ts);
 CREATE TABLE IF NOT EXISTS avoid (          -- topics a reader never wants (avoid.py)
     user TEXT NOT NULL, term TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (user, term)
 );
@@ -453,6 +458,37 @@ class Store:
                 "INSERT INTO flashcards (deck_id, user, front, back, due, created) VALUES (?, ?, ?, ?, ?, ?)",
                 [(deck_id, user, f, b, now + i / 1000, now) for i, (f, b) in enumerate(cards)])
         return len(cards)
+
+    def deck_fronts(self, deck_id: int, user: str = "owner") -> set[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT front FROM flashcards WHERE deck_id = ? AND user = ?", (deck_id, user)).fetchall()
+        return {r["front"] for r in rows}
+
+    def add_lesson_notes(self, text: str, user: str = "owner", source: str = "italki", lesson: str = "",
+                         vocab: int = 0, concepts: int = 0) -> int:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO lesson_notes (user, source, lesson, text, ts, vocab, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user, source, lesson, text, time.time(), vocab, concepts))
+        return int(cur.lastrowid)
+
+    def set_lesson_note_counts(self, note_id: int, vocab: int, concepts: int, user: str = "owner") -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE lesson_notes SET vocab = ?, concepts = ? WHERE id = ? AND user = ?",
+                             (vocab, concepts, note_id, user))
+
+    def lesson_notes(self, user: str = "owner", source: str = "italki", limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, lesson, text, ts, vocab, concepts FROM lesson_notes WHERE user = ? AND source = ? "
+                "ORDER BY ts DESC LIMIT ?", (user, source, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def lesson_note(self, note_id: int, user: str = "owner") -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute("SELECT id, source, lesson, text, ts, vocab, concepts FROM lesson_notes "
+                                   "WHERE id = ? AND user = ?", (note_id, user)).fetchone()
+        return dict(row) if row else None
 
     def deck_cards(self, deck_id: int, user: str = "owner", limit: int = 500) -> list[dict[str, Any]]:
         with self._lock:

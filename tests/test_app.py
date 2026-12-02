@@ -1226,7 +1226,7 @@ def test_sign_in_and_per_user_feeds():
         r = sign_in(c, who, AXL)
         assert r.status_code == 303 and "liessure_session" in r.headers["set-cookie"]
         assert "httponly" in r.headers["set-cookie"].lower() and "secure" in r.headers["set-cookie"].lower()
-        assert c.get("/api/me").json() == {"user": "owner", "name": "Axl", "owner": True, "sso": True, "lang": "en", "todo": False}
+        assert c.get("/api/me").json() == {"user": "owner", "name": "Axl", "owner": True, "sso": True, "lang": "en", "todo": False, "tone_check": False}
         assert c.get("/api/sources").json()["sources"]["job"]["configured"]
         c.post("/api/math", json={"ref": "m", "topic": "algebra", "correct": True})
 
