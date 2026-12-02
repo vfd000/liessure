@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import dataclasses
 
-from . import auth, avoid, curator, focus, geoquiz, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources
+from . import auth, avoid, curator, focus, geoquiz, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources
 from .config import LESSON_LABELS
 from .config import KINDS, MAX_PER_LOAD, OWNER_ONLY_KINDS, RECALL_KINDS, Settings
 from .store import Store
@@ -142,6 +142,13 @@ class FlashIn(BaseModel):
 
 class FromCard(BaseModel):
     card: dict = Field(...)
+
+
+class LessonNotesIn(BaseModel):
+    text: str = Field(min_length=1, max_length=50_000)
+    lesson: str = Field("", max_length=120)   # "Sylvia, 30 Nov": how the notes are listed
+    concepts: bool = True                     # also ask the LLM for grammar and usage cards
+    dry_run: bool = False                     # read the notes and say what would be made, change nothing
 
 
 class CardToTodo(BaseModel):
@@ -1069,6 +1076,66 @@ def create_app(
         deck = store.deck_by_name(name, user) or store.add_deck(name, user, source="feed")
         store.add_flashcards(deck, made, user)
         return {"deck": deck, "made": [{"front": f, "back": b} for f, b in made]}
+
+    # ---------------------------------------------------------- italki lesson notes (italki.py)
+    ITALKI_VOCAB, ITALKI_CONCEPTS = "italki vocabulary", "italki grammar"
+
+    @app.post("/api/italki/notes")
+    async def italki_notes(request: Request, body: LessonNotesIn):
+        """A teacher's notes, pasted: vocabulary cards (hanzi / pinyin + English) and, with the LLM, concept cards.
+
+        Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
+        user = request.state.user
+        parsed = italki.parse_notes(body.text)
+        vdeck = store.deck_by_name(ITALKI_VOCAB, user)
+        cdeck = store.deck_by_name(ITALKI_CONCEPTS, user)
+        vocab = italki.dedupe(parsed.vocab, store.deck_fronts(vdeck, user) if vdeck else set())
+        concepts: list[tuple[str, str]] = []
+        note = ""
+        if body.concepts and settings.curator_enabled:
+            try:
+                made = await italki.concepts_from(request.app.state.client, settings_for(user), body.text)
+            except httpx.HTTPError as e:
+                made, note = [], f"no concept cards: the LLM didn't answer ({type(e).__name__})"
+            known = {italki.key(f) for f in (store.deck_fronts(cdeck, user) if cdeck else set())}
+            for f, b in made:
+                if italki.key(f) not in known:
+                    known.add(italki.key(f))
+                    concepts.append((f, b))
+        elif body.concepts:
+            note = "no concept cards: the LLM isn't set up"
+        out = {
+            "vocab": [{"hanzi": v.hanzi, "pinyin": v.pinyin, "english": v.english} for v in vocab],
+            "concepts": [{"front": f, "back": b} for f, b in concepts],
+            "skipped": len(parsed.vocab) - len(vocab), "unread_lines": parsed.other[:40],
+        }
+        if note:
+            out["note"] = note
+        if body.dry_run:
+            return out
+        if vocab:
+            vdeck = vdeck or store.add_deck(ITALKI_VOCAB, user, source="italki")
+            store.add_flashcards(vdeck, [v.card() for v in vocab], user)
+        if concepts:
+            cdeck = cdeck or store.add_deck(ITALKI_CONCEPTS, user, source="italki")
+            store.add_flashcards(cdeck, concepts, user)
+        out["id"] = store.add_lesson_notes(body.text, user, "italki", body.lesson.strip(), len(vocab), len(concepts))
+        return out
+
+    @app.get("/api/italki/notes")
+    async def italki_notes_list(request: Request, limit: int = Query(20, ge=1, le=200)):
+        """The notes kept so far, newest first (text cut to a preview)."""
+        rows = store.lesson_notes(request.state.user, "italki", limit)
+        for r in rows:
+            r["preview"] = r.pop("text")[:300]
+        return {"notes": rows}
+
+    @app.get("/api/italki/notes/{note_id}")
+    async def italki_note(request: Request, note_id: int):
+        row = store.lesson_note(note_id, request.state.user)
+        if not row or row["source"] != "italki":
+            raise HTTPException(404, "no such notes")
+        return row
 
     @app.post("/api/todo/from-card")
     async def todo_from_card(request: Request, body: CardToTodo):
