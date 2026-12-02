@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import dataclasses
 
-from . import auth, avoid, curator, focus, geoquiz, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources
+from . import auth, avoid, curator, focus, geoquiz, ise, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources, tones
 from .config import LESSON_LABELS
 from .config import KINDS, MAX_PER_LOAD, OWNER_ONLY_KINDS, RECALL_KINDS, Settings
 from .store import Store
@@ -390,7 +390,11 @@ def create_app(
         user = request.state.user
         return {"user": user, "name": request.state.name, "owner": user == auth.OWNER,
                 "sso": sso is not None, "lang": prefs_for(user).get("lang", "en"),
-                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token)}
+                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token),
+                "tone_check": tone_check_on()}
+
+    def tone_check_on() -> bool:
+        return bool(settings.ise_app_id and settings.ise_api_key and settings.ise_api_secret)
 
     def prefs_for(user: str) -> dict:
         return settings.user_prefs.get(settings.owner_sub if user == auth.OWNER else user, {}) or {}
@@ -1086,6 +1090,35 @@ def create_app(
 
         Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
         return await import_notes(request, body)
+
+    @app.post("/api/tones/check")
+    async def tone_check(request: Request, hanzi: str = Query(..., max_length=200),
+                         pinyin: str = Query("", max_length=400)):
+        """One spoken try at a Chinese card: the raw body is 16 kHz, 16-bit mono PCM. iFlytek says which
+        syllables' tones were wrong; the answer names each one and the tone it should be."""
+        if not tone_check_on():
+            raise HTTPException(503, "the tone check isn't set up (no iFlytek keys)")
+        pcm = await request.body()
+        if len(pcm) < 16000:  # under half a second
+            raise HTTPException(400, "that recording is too short")
+        try:
+            xml = await ise.assess(settings.ise_app_id, settings.ise_api_key, settings.ise_api_secret,
+                                   hanzi, pcm, host=settings.ise_host)
+            sylls, scores = ise.syllables(xml)
+        except ise.ISEError as e:
+            raise HTTPException(502, str(e))
+        except Exception as e:  # network, bad XML
+            log.warning("tone check failed: %s", e)
+            raise HTTPException(502, "the tone check didn't answer")
+        # The card's own pinyin when it lines up; otherwise the one iFlytek read the hanzi with.
+        py = italki.normalize_pinyin(pinyin)
+        if len(italki.tones(py)) != len(sylls):
+            py = " ".join(italki.normalize_pinyin(x.symbol) for x in sylls)
+        misses = tones.feedback(hanzi, py, ise.heard_tones(sylls))
+        missed = [i + 1 for i, x in enumerate(sylls) if x.status == "missed"]
+        return {"summary": tones.summary(misses), "misses": [m.__dict__ | {"say": m.say()} for m in misses],
+                "missed": missed, "finals_off": [i + 1 for i, x in enumerate(sylls) if x.final_wrong],
+                "scores": scores, "pinyin": py}
 
     @app.post("/api/italki/notes/pdf")
     async def italki_notes_pdf(request: Request, lesson: str = Query("", max_length=120),

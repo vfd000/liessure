@@ -28,7 +28,9 @@ const UI = {
     "cards": "tarjetas", "due": "pendientes", "Added.": "Añadida.", "Importing…": "Importando…",
     "Imported": "Importadas", "Couldn't import that": "No se pudo importar",
     "Teacher's notes (italki)": "Notas de la profesora (italki)", "Paste the notes from the lesson chat": "Pega las notas del chat de la clase",
-    "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "Cards from PDF": "Tarjetas desde PDF", "already in the deck": "ya en el mazo",
+    "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "Hear it": "Escuchar", "Say it": "Decirlo", "Checking…": "Revisando…",
+    "Listening…": "Escuchando…", "No microphone": "Sin micrófono", "Missed syllable": "Faltó la sílaba",
+    "Couldn't check that": "No se pudo revisar", "Cards from PDF": "Tarjetas desde PDF", "already in the deck": "ya en el mazo",
     "Couldn't tick it off the To Do list": "No se pudo marcar en la lista",
     "Listen": "Escuchar", "Stop": "Parar", "Skip": "Saltar", "Loading…": "Cargando…", "Starting…": "Empezando…",
     "Nothing more to read right now.": "No hay más para leer ahora.",
@@ -532,7 +534,84 @@ function renderFlash(c, cardEl) {
   row.append(again, good);
   showBtn.onclick = () => { back.hidden = false; row.hidden = false; showBtn.remove(); report(c, "play"); };
   box.append(showBtn, back, row, result);
+  if (/[\u3400-\u9fff]/.test(c.title)) box.append(toneRow(c.title, (c.flash.back || "").split("\n")[0]));
   return box;
+}
+
+// Chinese cards: hear it (the device's own Chinese voice) and, with the tone check set up, say it and
+// hear which syllable's tone was off.
+let TONE_CHECK = false;
+
+function hearIt(hanzi) {
+  const u = new SpeechSynthesisUtterance(hanzi.replace(/[A-Za-z]+/g, ""));
+  u.lang = "zh-CN";
+  u.rate = 0.8;
+  const v = speechSynthesis.getVoices().find((x) => /^zh[-_]CN/i.test(x.lang));
+  if (v) u.voice = v;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
+function toneRow(hanzi, pinyin) {
+  const row = el("div", "quiz-row");
+  const out = el("p", "quiz-result");
+  const hear = el("button", "", "🔊 " + t("Hear it"));
+  hear.onclick = () => hearIt(hanzi);
+  row.append(hear);
+  if (TONE_CHECK && navigator.mediaDevices) {
+    const say = el("button", "", "🎙 " + t("Say it"));
+    let rec = null;
+    say.onclick = async () => {
+      if (rec) { say.disabled = true; out.textContent = t("Checking…"); return rec.stop(); }
+      try { rec = await recordPcm(); } catch { out.textContent = t("No microphone"); return; }
+      say.textContent = "⏹ " + t("Done");
+      out.textContent = t("Listening…");
+      const pcm = await rec.done;
+      rec = null;
+      try {
+        const r = await fetch("/api/tones/check?" + new URLSearchParams({ hanzi, pinyin }),
+          { method: "POST", body: pcm });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || "");
+        const extra = j.missed.length ? ` ${t("Missed syllable")} ${j.missed.join(", ")}.` : "";
+        out.textContent = j.summary + extra;
+        if (j.misses.length) setTimeout(() => hearIt(hanzi), 400);
+      } catch (e) { out.textContent = e.message || t("Couldn't check that"); }
+      say.disabled = false;
+      say.textContent = "🎙 " + t("Say it");
+    };
+    row.append(say);
+  }
+  const box = el("div", "");
+  box.append(row, out);
+  return box;
+}
+
+// 16 kHz, 16-bit mono PCM from the microphone, until stop() (or 15 seconds).
+async function recordPcm() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const parts = [];
+  node.onaudioprocess = (e) => parts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  src.connect(node);
+  node.connect(ctx.destination);
+  let finish;
+  const done = new Promise((res) => { finish = res; });
+  const stop = () => {
+    clearTimeout(timer);
+    node.disconnect(); src.disconnect();
+    stream.getTracks().forEach((tr) => tr.stop());
+    ctx.close();
+    const n = parts.reduce((a, p) => a + p.length, 0);
+    const pcm = new Int16Array(n);
+    let i = 0;
+    for (const p of parts) for (const x of p) pcm[i++] = Math.max(-1, Math.min(1, x)) * 0x7fff;
+    finish(pcm.buffer);
+  };
+  const timer = setTimeout(stop, 15000);
+  return { stop, done };
 }
 
 async function nextStudyCard() {
@@ -1538,7 +1617,7 @@ new IntersectionObserver((entries) => {
 }, { rootMargin: "600px" }).observe(sentinel);
 
 let CAN_TODO = false; // the owner, with the lists service: cards can go onto the To Do list
-const whoami = fetch("/api/me").then((r) => r.json()).then((me) => { UI_LANG = me.lang || "en"; CAN_TODO = !!me.todo; return me; })
+const whoami = fetch("/api/me").then((r) => r.json()).then((me) => { UI_LANG = me.lang || "en"; CAN_TODO = !!me.todo; TONE_CHECK = !!me.tone_check; return me; })
   .catch(() => ({}));
 whoami.then(() => fetch("/api/sources")).then((r) => r.json()).then(({ language, sources }) => {
   configured = Object.keys(sources).filter((k) => sources[k].configured && sources[k].weight > 0);

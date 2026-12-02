@@ -1,7 +1,7 @@
 # italki lesson notes and Mandarin pronunciation practice
 
-Status: notes import and tone logic built (this branch). Pronunciation scoring is a plan that waits
-on a choice of speech service.
+Status: notes import (paste or PDF) and the tone check built (this branch). The tone check uses
+iFlytek, his pick ("all I'm doing is practicing Chinese"), and waits on an iFlytek account and keys.
 
 ## What italki gives us
 
@@ -30,6 +30,13 @@ Since the content can't be fetched without breaking the terms, the person copies
 (chat or lesson page) and pastes them into Liessure, or into Claude, which posts them to the same API.
 
 `POST /api/italki/notes` `{text, lesson?, concepts=true, dry_run=false}`
+
+`POST /api/italki/notes/pdf?lesson=&concepts=&dry_run=` with the PDF as the body: the notes she sends
+as a PDF. The text comes from poppler's `pdftotext -layout` (installed in the image), which keeps
+pinyin written above its hanzi (ruby style) on the line just above them. The parser queues those
+syllables and gives each hanzi one, so 你的猫叫什么（名字）？ gets nǐ de māo jiào shén me míng zì. Plain
+extraction (and pypdf) moves a bracketed word's pinyin past the next sentence, so it isn't used.
+First real test, the 1 Dec 2026 notes: 43 cards, all with the right pinyin; only the header line unread.
 
 1. `app/italki.py` reads vocabulary lines in the shapes teachers use: hanzi, pinyin, English on one
    line in any order, with brackets, dashes, colons, slashes, bars or tabs between; tone numbers
@@ -83,13 +90,24 @@ What hears the tone (researched 2 Dec 2026, vendor docs):
 | SpeechSuper | Unknown (docs behind contact form) | ? | about $36 to 54 a month (2022 listing) | ? |
 | Self-hosted pitch contour | Yes, our own: align to the known pinyin, pitch with parselmouth, classify each syllable's contour | Yes (short, low energy) | free, CPU | Stays home |
 
-Recommended: **Azure for the model voice (neural TTS, effectively free) and an overall score, plus a
-self-hosted tone classifier** for the per-syllable "heard X, expected Y". Audio never leaves the
-house for the tone part, and Azure keeps nothing. If the home classifier proves too rough, try
-iFlytek's free tier on the same recordings before paying for anything.
+Chosen: **iFlytek** (his call, 2 Dec 2026). It's the one service that says per syllable that the tone
+was wrong, and its free tier (100k calls over 3 months, then about $0.003 a call) covers practice.
 
-Flow: the card plays the TTS, records in the page (MediaRecorder), posts the clip with the card's
-hanzi and pinyin; the server gets heard tones from the classifier (and Azure's score), runs
-`tones.feedback`, and the card shows and speaks the result with the model audio again.
+Built (`app/ise.py`, `POST /api/tones/check`):
+- The card plays the hanzi with the device's own Chinese voice (browser speech synthesis: free, no key).
+- **Say it** records 16 kHz, 16-bit mono PCM in the page and posts it with the card's hanzi and pinyin.
+- The server streams it to iFlytek (`wss://ise-api-sg.xf-yun.com/v2/ise`, HMAC-signed, `ent=cn_vip`,
+  `read_word` up to four characters, `read_sentence` beyond). Only the Chinese characters go as the
+  reference text; the API takes no digits or Latin.
+- From the XML, each syllable's final (`is_yun=1`) gives `perr_msg` 2 or 3 for a wrong tone, and
+  `mono_tone`. Where `mono_tone` differs from the expected tone it's taken as the heard tone ("you said
+  the 4th tone"); where it repeats the expected tone (the docs don't say which it is) the answer is only
+  "the tone was off". To be checked on the first real recordings.
+- `tones.feedback` then names the syllable and the tone it should be, after sandhi, and the card says it
+  and plays the word again. Missed syllables and wrong finals are returned too.
 
-Waiting on him: which speech route, and an Azure Speech key (his account, a small monthly cost) if Azure.
+Settings: `ISE_APP_ID`, `ISE_API_KEY`, `ISE_API_SECRET` (from the iFlytek global console's ISE app),
+`ISE_HOST` (default the Singapore host). Without them the Say it button doesn't show.
+
+Waiting on him: an iFlytek global account (global.xfyun.cn) and an ISE app's three keys, then a deploy.
+Recordings go to iFlytek, a Chinese provider; he said that's fine for Chinese practice.

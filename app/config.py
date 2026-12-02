@@ -279,6 +279,11 @@ class Settings:
     llm_url: str = ""
     llm_key: str = ""
     llm_model: str = "fast-haiku"
+    # iFlytek pronunciation assessment, for the Mandarin tone check (app/ise.py). Empty: no tone check.
+    ise_app_id: str = ""
+    ise_api_key: str = ""
+    ise_api_secret: str = ""
+    ise_host: str = "ise-api-sg.xf-yun.com"
     curator_profile: str = DEFAULT_PROFILE
     curator_channels: list[str] = field(default_factory=list)
     language_channels: list[str] = field(default_factory=list)
@@ -415,6 +420,10 @@ class Settings:
             llm_url=_strip(_env("LLM_URL")),
             llm_key=_env("LLM_KEY"),
             llm_model=_env("LLM_MODEL", "fast-haiku"),
+            ise_app_id=_env("ISE_APP_ID"),
+            ise_api_key=_env("ISE_API_KEY"),
+            ise_api_secret=_env("ISE_API_SECRET"),
+            ise_host=_env("ISE_HOST", "ise-api-sg.xf-yun.com"),
             curator_profile=_env("CURATOR_PROFILE", DEFAULT_PROFILE),
             curator_channels=parse_list(_env("CURATOR_CHANNELS")),
             language_channels=parse_list(_env("LANGUAGE_CHANNELS")),

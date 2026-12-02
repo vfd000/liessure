@@ -62,13 +62,17 @@ class Miss:
     expected: int
 
     def say(self) -> str:
+        if not self.heard:  # the service said the tone was off without saying which one it heard
+            return (f"Syllable {self.index + 1}, {self.syllable}: the tone was off; "
+                    f"it should be the {NAMES[self.expected]}.")
         return (f"Syllable {self.index + 1}, {self.syllable}: you said the {NAMES[self.heard]}; "
                 f"it should be the {NAMES[self.expected]}.")
 
 
 def feedback(hanzi: str, pinyin: str, heard: list[int | None]) -> list[Miss]:
     """The syllables whose heard tone isn't the spoken target. `heard` has one tone per syllable
-    (1-5, None where the service couldn't tell); a length mismatch compares what lines up."""
+    (1-5; 0 where the tone was wrong but which one wasn't said; None where it was fine or couldn't be
+    told); a length mismatch compares what lines up."""
     target = spoken(hanzi, pinyin)
     misses = []
     for i, ((base, want), got) in enumerate(zip(target, heard)):
