@@ -28,7 +28,7 @@ const UI = {
     "cards": "tarjetas", "due": "pendientes", "Added.": "Añadida.", "Importing…": "Importando…",
     "Imported": "Importadas", "Couldn't import that": "No se pudo importar",
     "Teacher's notes (italki)": "Notas de la profesora (italki)", "Paste the notes from the lesson chat": "Pega las notas del chat de la clase",
-    "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "already in the deck": "ya en el mazo",
+    "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "Cards from PDF": "Tarjetas desde PDF", "already in the deck": "ya en el mazo",
     "Couldn't tick it off the To Do list": "No se pudo marcar en la lista",
     "Listen": "Escuchar", "Stop": "Parar", "Skip": "Saltar", "Loading…": "Cargando…", "Starting…": "Empezando…",
     "Nothing more to read right now.": "No hay más para leer ahora.",
@@ -572,6 +572,7 @@ const deckDialog = (() => {
     <h3 class="sub imp-h"></h3><div class="quiz-row"><input type="file" class="file" accept=".csv,.tsv,.txt,.apkg,.colpkg"><button type="button" class="imp"></button></div>
     <h3 class="sub itk-h"></h3><textarea class="itk-notes" rows="5" maxlength="50000"></textarea>
     <div class="quiz-row"><input class="itk-lesson" maxlength="120"><button type="button" class="itk"></button></div>
+    <div class="quiz-row"><input type="file" class="itk-pdf" accept=".pdf,application/pdf"><button type="button" class="itk-up"></button></div>
     <p class="why status"></p></form>`;
   document.body.append(d);
   return d;
@@ -596,6 +597,7 @@ async function openDecks() {
   $(".itk-notes").placeholder = t("Paste the notes from the lesson chat");
   $(".itk-lesson").placeholder = t("Lesson (optional)");
   $(".itk").textContent = t("Make cards");
+  $(".itk-up").textContent = t("Cards from PDF");
   const status = $(".status");
   const refresh = async () => {
     const decks = (await (await fetch("/api/decks")).json()).decks;
@@ -651,12 +653,7 @@ async function openDecks() {
     status.textContent = r.ok ? `${t("Imported")} ${j.cards} ${t("cards")}` : (j.detail || t("Couldn't import that"));
     refresh();
   };
-  $(".itk").onclick = async () => {
-    const text = $(".itk-notes").value.trim();
-    if (!text) return;
-    status.textContent = t("Importing…");
-    const r = await fetch("/api/italki/notes", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, lesson: $(".itk-lesson").value.trim() }) });
+  const itkDone = async (r) => {
     const j = await r.json().catch(() => ({}));
     if (r.ok) {
       status.textContent = `${t("Imported")} ${j.vocab.length + j.concepts.length} ${t("cards")}` +
@@ -664,6 +661,20 @@ async function openDecks() {
       $(".itk-notes").value = $(".itk-lesson").value = "";
     } else status.textContent = j.detail || t("Couldn't import that");
     refresh();
+  };
+  $(".itk").onclick = async () => {
+    const text = $(".itk-notes").value.trim();
+    if (!text) return;
+    status.textContent = t("Importing…");
+    await itkDone(await fetch("/api/italki/notes", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text, lesson: $(".itk-lesson").value.trim() }) }));
+  };
+  $(".itk-up").onclick = async () => {
+    const f = $(".itk-pdf").files[0];
+    if (!f) return;
+    status.textContent = t("Importing…");
+    await itkDone(await fetch("/api/italki/notes/pdf?" + new URLSearchParams({ lesson: $(".itk-lesson").value.trim() }),
+      { method: "POST", body: f }));
   };
   status.textContent = "";
   await refresh().catch(() => {});

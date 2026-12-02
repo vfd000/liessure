@@ -20,6 +20,9 @@ else in the notes (a grammar point, why 了 goes there) goes to the LLM, which w
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import tempfile
 import unicodedata
 from dataclasses import dataclass
 
@@ -180,18 +183,47 @@ def _parts(text: str) -> list[str]:
     return [p.strip(" ,;.-–—") for p in _SEP.split(text) if p and p.strip(" ,;.-–—")]
 
 
+_CLOSE = "，。！？、；：”’）》…"
+
+
+def _hanzi_span(line: str) -> tuple[int, int] | None:
+    """Where the Chinese is: from the first hanzi to the last (and its closing punctuation), so a name in
+    Latin letters inside a sentence stays with it (我的名字是 Axl。). If the stretch holds more than two
+    Latin words it's an explanation that quotes Chinese, and only the first run of hanzi counts."""
+    idx = [k for k, ch in enumerate(line) if _HAS_CJK.match(ch)]
+    if not idx:
+        return None
+    a = idx[0]
+    b = max(k for k, ch in enumerate(line) if _HAS_CJK.match(ch) or ch in _CLOSE) + 1
+    if len(re.findall(r"[A-Za-z]+", line[a:b])) > 2:
+        m = _CJK_RUN.search(line)
+        return m.start(), m.end()
+    return a, b
+
+
+def _squeeze(hanzi: str) -> str:
+    """Spaces out from between hanzi (PDFs space them for the pinyin above), kept next to Latin words."""
+    return re.sub(rf"(?<=[{CJK}，。！？、；：”’（）《》…/+])\s+(?=[{CJK}，。！？、；：“‘（）《》…/+])", "", hanzi.strip())
+
+
+def hanzi_count(text: str) -> int:
+    return len(_HAS_CJK.findall(text))
+
+
 def parse_line(line: str) -> Vocab | None:
     """One line holding hanzi and something more (pinyin and/or English) -> Vocab."""
     line = _BULLET.sub("", line).strip()
-    m = _CJK_RUN.search(line)
-    if not m:
+    span = _hanzi_span(line)
+    if not span:
         return None
-    hanzi = re.sub(r"\s+", "", m.group(0))
-    rest = (line[:m.start()] + " | " + line[m.end():]).strip(" |")
+    a, b = span
+    hanzi = _squeeze(line[a:b])
+    rest = (line[:a] + " | " + line[b:]).strip(" |")
     pinyin, english = "", ""
     parts = _parts(rest)
     for n, p in enumerate(parts):
-        if not pinyin and n == 0 and len(parts) > 1 and not _has_tone(p) and all(is_pinyin_word(w) for w in p.split()):
+        if (not pinyin and n == 0 and len(parts) > 1 and not _has_tone(p) and len((split_syllables(p.replace(" ", "")) or [])) > 1
+                and all(is_pinyin_word(w) for w in p.split())):
             pinyin = p  # toneless pinyin set apart by brackets or a dash: "你好 (ni hao) - hello"
         else:
             lead, tail = ("", p) if pinyin else _pinyin_lead(p)
@@ -212,10 +244,39 @@ class Parsed:
     other: list[str]  # lines that weren't vocabulary: explanations, examples, chat
 
 
+# Look-alike letters that pinyin fonts and PDFs use: script g (ɡ) and Latin alpha (ɑ).
+_LOOKALIKE = str.maketrans({"\u0261": "g", "\u0251": "a"})
+
+
+def _pinyin_only(line: str) -> list[str] | None:
+    """The syllables of a line that is nothing but pinyin, else None."""
+    out: list[str] = []
+    for w in line.split():
+        sy = split_syllables(w.strip(",.;!?，。！？"))
+        if not sy:
+            return None
+        out += sy
+    return out or None
+
+
 def parse_notes(text: str) -> Parsed:
+    """Every vocabulary and sentence line in the notes, and the lines that aren't.
+
+    Notes exported to PDF (italki's, or a teacher's own) often set pinyin as ruby: the syllables on the
+    line(s) *above* the hanzi, broken wherever the layout broke them, and several sentences' pinyin can
+    come before their hanzi lines. Pinyin-only lines are queued, and each hanzi line without pinyin of its
+    own takes one syllable per hanzi from the front of the queue."""
+    text = text.translate(_LOOKALIKE)
     lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").split("\n")]
     vocab: list[Vocab] = []
     other: list[str] = []
+    queue: list[str] = []
+
+    def take(hanzi: str) -> str:
+        n = hanzi_count(hanzi)
+        got, queue[:] = queue[:n], queue[n:]
+        return normalize_pinyin(" ".join(got))
+
     i = 0
     while i < len(lines):
         raw = _BULLET.sub("", lines[i]).strip()
@@ -223,19 +284,40 @@ def parse_notes(text: str) -> Parsed:
             i += 1
             continue
         cjk_only = _HAS_CJK.search(raw) and not re.search(r"[A-Za-zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]", raw)
+        if not _HAS_CJK.search(raw):
+            sy = _pinyin_only(raw)
+            if sy and (_has_tone(raw) or queue or (i + 1 < len(lines) and _HAS_CJK.search(lines[i + 1] or ""))
+                       or all(len(x) <= 3 for x in sy)):
+                queue += sy
+                i += 1
+                continue
+        if queue and _HAS_CJK.search(raw):
+            if cjk_only:
+                vocab.append(Vocab(_squeeze(raw), take(raw), ""))
+                i += 1
+                continue
+            v = parse_line(raw)
+            if v and not v.pinyin and len(v.english.split()) <= 12:
+                v.pinyin = take(v.hanzi)
+                vocab.append(v)
+                i += 1
+                continue
+        if queue and not _HAS_CJK.search(raw):
+            other.append(" ".join(queue))  # pinyin that no hanzi line claimed
+            queue.clear()
         if cjk_only:
             # A block: hanzi, then pinyin on the next line, then (optionally) English.
             nxt = [_BULLET.sub("", ln).strip() for ln in lines[i + 1:i + 3]]
             if nxt and nxt[0] and not _HAS_CJK.search(nxt[0]) and all(is_pinyin_word(w) for w in nxt[0].split()):
                 eng = nxt[1] if len(nxt) > 1 and nxt[1] and not _HAS_CJK.search(nxt[1]) and not (
                     all(is_pinyin_word(w) for w in nxt[1].split()) and _has_tone(nxt[1])) else ""
-                vocab.append(Vocab(re.sub(r"\s+", "", raw), normalize_pinyin(nxt[0]), eng))
+                vocab.append(Vocab(_squeeze(raw), normalize_pinyin(nxt[0]), eng))
                 i += 3 if eng else 2
                 continue
             if nxt and nxt[0] and not _HAS_CJK.search(nxt[0]) and len(nxt[0].split()) <= 12:
                 # Hanzi, then English on its own line.
                 lead, tail = _pinyin_lead(nxt[0])
-                vocab.append(Vocab(re.sub(r"\s+", "", raw), normalize_pinyin(lead), tail))
+                vocab.append(Vocab(_squeeze(raw), normalize_pinyin(lead), tail))
                 i += 2
                 continue
             other.append(raw)
@@ -248,6 +330,8 @@ def parse_notes(text: str) -> Parsed:
         else:
             other.append(raw)
         i += 1
+    if queue:
+        other.append(" ".join(queue))
     return Parsed(dedupe(vocab), other)
 
 
@@ -288,3 +372,19 @@ async def concepts_from(client, s, notes: str, ask=None) -> list[tuple[str, str]
         if isinstance(c, dict) and str(c.get("front", "")).strip() and str(c.get("back", "")).strip():
             out.append((" ".join(str(c["front"]).split())[:500], str(c["back"]).strip()[:1500]))
     return out
+
+
+def pdf_text(data: bytes) -> str:
+    """A PDF's text with poppler's pdftotext in layout mode (the Dockerfile installs poppler-utils).
+    Layout mode matters: it puts ruby pinyin on its own line right above the hanzi it belongs to, where
+    plain extraction can move a bracketed word's pinyin past the next sentence."""
+    exe = shutil.which("pdftotext")
+    if not exe:
+        raise ValueError("pdftotext isn't installed here")
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+        f.write(data)
+        f.flush()
+        r = subprocess.run([exe, "-layout", "-enc", "UTF-8", f.name, "-"], capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise ValueError(r.stderr.decode("utf-8", "replace").strip()[:200] or "pdftotext failed")
+    return r.stdout.decode("utf-8", "replace")

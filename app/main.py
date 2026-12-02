@@ -1085,6 +1085,26 @@ def create_app(
         """A teacher's notes, pasted: vocabulary cards (hanzi / pinyin + English) and, with the LLM, concept cards.
 
         Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
+        return await import_notes(request, body)
+
+    @app.post("/api/italki/notes/pdf")
+    async def italki_notes_pdf(request: Request, lesson: str = Query("", max_length=120),
+                               concepts: bool = Query(True), dry_run: bool = Query(False)):
+        """The notes as a PDF (the raw request body): read with pdftotext's layout mode, which keeps pinyin
+        set above its hanzi on the line just before it, then made into cards as pasted notes are."""
+        data = await request.body()
+        if not data.startswith(b"%PDF") or len(data) > 20 * 2 ** 20:
+            raise HTTPException(400, "send a PDF (up to 20 MB) as the request body")
+        try:
+            text = await asyncio.to_thread(italki.pdf_text, data)
+        except (OSError, ValueError) as e:
+            raise HTTPException(400, f"couldn't read that PDF: {e}")
+        if not text.strip():
+            raise HTTPException(400, "no text in that PDF (a scan needs OCR first)")
+        return await import_notes(request, LessonNotesIn(text=text[:50_000], lesson=lesson, concepts=concepts,
+                                                         dry_run=dry_run))
+
+    async def import_notes(request: Request, body: LessonNotesIn) -> dict:
         user = request.state.user
         parsed = italki.parse_notes(body.text)
         vdeck = store.deck_by_name(ITALKI_VOCAB, user)

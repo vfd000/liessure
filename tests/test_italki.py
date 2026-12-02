@@ -134,3 +134,36 @@ def test_tone_feedback_names_the_wrong_syllable():
     # Saying 你好 as written (two 3rd tones) is the classic slip.
     assert [m.index for m in tones.feedback("你好", "nǐ hǎo", [3, 3])] == [0]
     assert tones.summary(tones.feedback("你好", "nǐ hǎo", [2, None])) == "Tones all right."
+
+
+# pdftotext -layout output of a teacher's notes: ruby pinyin on the line above its hanzi.
+RUBY = """26.12.1 Notes
+    nǐ   zhù zài nǎ ér
+1. 你 住   在   哪 儿？Where do you live?
+ nǐ de māo jiào shén me míng zì
+2. 你的猫叫什么（名字）？What is your cat's name?
+   wǒ de míng zì shì
+3. 我的名字是 Axl。My name is Axl.
+ zài
+4. 在   in/on/at
+"""
+
+
+def test_ruby_pinyin_from_a_pdf_layout():
+    p = italki.parse_notes(RUBY)
+    got = [(v.hanzi, v.pinyin, v.english) for v in p.vocab]
+    assert got == [
+        ("你住在哪儿？", "nǐ zhù zài nǎ ér", "Where do you live?"),
+        ("你的猫叫什么（名字）？", "nǐ de māo jiào shén me míng zì", "What is your cat's name?"),
+        ("我的名字是 Axl。", "wǒ de míng zì shì", "My name is Axl"),
+        ("在", "zài", "in; on; at"),
+    ]
+    assert p.other == ["26.12.1 Notes"]
+
+
+def test_notes_pdf_route(monkeypatch):
+    monkeypatch.setattr(italki, "pdf_text", lambda data: RUBY)
+    with make_client(full_settings()) as c:
+        assert c.post("/api/italki/notes/pdf", content=b"not a pdf").status_code == 400
+        r = c.post("/api/italki/notes/pdf?dry_run=true", content=b"%PDF-1.7 ...").json()
+        assert len(r["vocab"]) == 4 and "id" not in r
