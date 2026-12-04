@@ -428,8 +428,8 @@ def create_app(
             # Lessons are their way into a new language; a whole Wikipedia article in it is a wall of text.
             changes["language_wiki"] = False
         if user != auth.OWNER:
-            # The owner's own practice links (drill app, Lingopie) aren't theirs.
-            changes["language_practice_url"] = ""
+            # Lingopie is the owner's own subscription. The practice app is per-person
+            # (each signs in and gets their own lessons and schedule), so it stays.
             changes["lingopie_url"] = ""
         return dataclasses.replace(settings, **changes)
 

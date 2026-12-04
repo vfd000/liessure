@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree
 from typing import Any, Awaitable, Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -906,6 +906,17 @@ RESOURCES: dict[str, list[tuple[str, str, str]]] = {
 }
 
 
+def practice_link(base: str, code: str | None) -> str:
+    """Open the practice app on this language (its ?language= survives the SSO round trip).
+    A bare host gets the app's /web/ path; a URL that already names a page keeps it."""
+    if not code:
+        return base
+    parts = urlsplit(base)
+    path = parts.path if parts.path not in ("", "/") else "/web/"
+    query = "&".join(q for q in (parts.query, urlencode({"language": code})) if q)
+    return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
 def learning_language(s: Settings, rng: random.Random) -> tuple[str, str]:
     """The current language (first) twice as often as each later one."""
     langs = s.languages_learning
@@ -927,8 +938,8 @@ async def language(client: httpx.AsyncClient, s: Settings, rng: random.Random) -
                 title=f"Five minutes of {lang} drills",
                 subtitle="Your spaced-repetition queue",
                 blurb="Clear whatever is due. It's shorter than a front page.",
-                url=s.language_practice_url,
-                ref=f"drill:{code or lang}",  # one per language: they share the practice URL
+                url=practice_link(s.language_practice_url, code),
+                ref=f"drill:{code or lang}",
             )
         options += [drill, drill]  # the drill is the best use of the minute; weight it
 
