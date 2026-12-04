@@ -1513,9 +1513,12 @@ def test_a_spanish_reader_gets_spanish_help_and_no_wikipedia_walls(monkeypatch):
         assert q.startswith("Reply only in Spanish")
         r = d.post("/api/math/help", json={"question": "q", "answer": "1", "theirs": "2"})
         assert r.status_code == 200 and seen["system"].endswith("Write the whole explanation in Spanish.")
-        labels = {d.get("/api/card/language").json().get("label") for _ in range(30)}
-        assert not any("Wikipedia" in (l or "") for l in labels)  # no whole articles in a language she's starting
-        assert not any("practice" in (l or "") for l in labels)  # and not the owner's drill
+        cards = [d.get("/api/card/language").json() for _ in range(40)]
+        assert not any("Wikipedia" in (c.get("label") or "") for c in cards)  # no whole articles in a language she's starting
+        # The practice app is per-person now: her drill card opens it on one of HER languages.
+        drills = {c["url"] for c in cards if (c.get("label") or "").endswith(" practice")}
+        assert drills and drills <= {"https://practice.example/web/?language=en",
+                                     "https://practice.example/web/?language=ko"}
     with TestClient(app, base_url="https://testserver") as a:
         sign_in(a, who, AXL)
         q = parse_qs(urlparse(a.get("/api/card/math").json()["actions"][0]["url"]).query)["q"][0]
@@ -2541,3 +2544,11 @@ def test_focus_skips_pages_that_dont_teach_a_capability():
             return await fo.index_pages(c, "https://d.example/llms.txt", random.Random(1))
     fo._index_cache.data.clear()
     assert [(p["title"], p["product"]) for p in asyncio.run(run2())] == [("Route requests to R2", "Basin")]
+
+
+def test_practice_link_opens_the_app_on_a_language():
+    from app.sources import practice_link
+    assert practice_link("https://practice.liess.tv", "zh") == "https://practice.liess.tv/web/?language=zh"
+    assert practice_link("https://practice.liess.tv/", "ko") == "https://practice.liess.tv/web/?language=ko"
+    assert practice_link("https://p.example/web/?x=1", "te") == "https://p.example/web/?x=1&language=te"
+    assert practice_link("https://p.example", None) == "https://p.example"
