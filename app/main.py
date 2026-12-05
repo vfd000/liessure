@@ -403,7 +403,7 @@ def create_app(
         """The settings a person's cards are made with: their reading language, news, interests and lessons."""
         p = prefs_for(user)
         if not p:
-            return settings
+            return settings if user == auth.OWNER else dataclasses.replace(settings, jobs_on_behalf=user)
         changes: dict = {}
         if p.get("wikipedia"):
             changes["wikipedia_lang"] = p["wikipedia"]
@@ -428,6 +428,7 @@ def create_app(
             # Lessons are their way into a new language; a whole Wikipedia article in it is a wall of text.
             changes["language_wiki"] = False
         if user != auth.OWNER:
+            changes["jobs_on_behalf"] = user  # their own job search, never the owner's
             # Lingopie is the owner's own subscription. The practice app is per-person
             # (each signs in and gets their own lessons and schedule), so it stays.
             changes["lingopie_url"] = ""
@@ -841,13 +842,15 @@ def create_app(
 
     @app.get("/api/job/{job_id}/description")
     async def job_description(request: Request, job_id: int):
-        """A job card's full description, fetched when it's expanded. The owner's only, like job cards."""
+        """A job card's full description, fetched when it's expanded, from the reader's own job search."""
         if "job" not in kinds_for(request.state.user):
             raise HTTPException(404)
         if not (settings.jobs.url and settings.jobs_token):
             raise HTTPException(409, "jobs service not configured")
         try:
-            text = await sources.job_description(request.app.state.client, settings, job_id)
+            text = await sources.job_description(request.app.state.client, settings_for(request.state.user), job_id)
+        except sources.Unavailable:
+            raise HTTPException(404)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"the jobs service didn't answer: {type(e).__name__}")
         return {"text": text[:60000]}

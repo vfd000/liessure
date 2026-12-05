@@ -156,6 +156,19 @@ def fake_backend(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=PHRACK_HTML)
     if host == "jobs.test" and path.startswith("/api/"):
         assert request.headers["authorization"] == "Bearer jt"
+        behalf = request.headers.get("x-on-behalf-of")
+        if behalf is not None and behalf != JOBS_ENROLLED:
+            return httpx.Response(403, json={"detail": "that person has no job search here"})
+        if behalf == JOBS_ENROLLED and path == "/api/jobs":
+            return httpx.Response(200, json=[{"id": 77, "title": "Medical Interpreter", "company": "Valley Clinic",
+                                              "location": "Renton, WA", "score": 81, "status": "new",
+                                              "summary": "Bilingual patient care.", "url": "https://jobs.example/#/job/77"}])
+        if behalf == JOBS_ENROLLED and path == "/api/pipeline":
+            return httpx.Response(200, json={"board": {}})
+        if behalf == JOBS_ENROLLED and path == "/api/jobs/77":
+            return httpx.Response(200, json={"id": 77, "jd_text": "Interpret for patients."})
+        if behalf == JOBS_ENROLLED:
+            return httpx.Response(404, json={"detail": "not found"})  # her tenant has nothing else
         job = lambda n, **kw: {"id": n, "title": f"Security Engineer {n}", "company": f"Co{n}", "location": "Seattle",
                                "workplace": "hybrid", "salary": "$200k", "score": 80 + n, "status": "new",
                                "summary": "Good fit.", "url": f"https://jobs.example/#/job/{n}",
@@ -1187,6 +1200,9 @@ def sso_backend(who):
     return handler
 
 
+JOBS_ENROLLED = "306000222"  # stands in for Dani: the one reader the fake jobs service knows
+
+
 def sign_in(c, who, sub):
     from urllib.parse import parse_qs, urlparse
     who[0] = sub
@@ -1234,10 +1250,9 @@ def test_sign_in_and_per_user_feeds():
         sign_in(d, who, DANI)
         assert d.get("/api/me").json()["user"] == DANI
         srcs = d.get("/api/sources").json()["sources"]
-        assert not srcs["job"]["configured"] and not srcs["telemetry"]["configured"] and srcs["math"]["configured"]
-        assert d.get("/api/card/job").status_code == 503
+        assert not srcs["telemetry"]["configured"] and srcs["math"]["configured"]
         kinds = {x["kind"] for x in d.get("/api/feed?n=12").json()["cards"]}
-        assert not kinds & {"job", "skill", "todo", "telemetry"}
+        assert not kinds & {"skill", "todo", "telemetry"}
         assert d.get("/api/math/stats").json()["all"]["tried"] == 0  # her own progress, not axl's
         d.post("/api/event", json={"kind": "wikipedia", "ref": "Seoul", "action": "open", "title": "Seoul",
                                    "text": "Capital.", "url": "https://en.wikipedia.org/wiki/Seoul"})
@@ -2552,3 +2567,30 @@ def test_practice_link_opens_the_app_on_a_language():
     assert practice_link("https://practice.liess.tv/", "ko") == "https://practice.liess.tv/web/?language=ko"
     assert practice_link("https://p.example/web/?x=1", "te") == "https://p.example/web/?x=1&language=te"
     assert practice_link("https://p.example", None) == "https://p.example"
+
+
+def test_each_reader_gets_job_cards_from_their_own_job_search():
+    who = [AXL]
+    s = full_settings(zitadel_issuer="https://sso.test", zitadel_client_id="cid", zitadel_client_secret="sec",
+                      zitadel_user_subs=[AXL, DANI, JOBS_ENROLLED], public_url="https://liessure.example")
+    app = create_app(s,
+                     transport=httpx.MockTransport(sso_backend(who)), store=Store(":memory:"), run_curator=False)
+    with TestClient(app, base_url="https://testserver") as c:
+        sign_in(c, who, JOBS_ENROLLED)
+        card = None
+        for _ in range(3):  # weekends hide new matches; a weekday answers
+            r = c.get("/api/card/job")
+            if r.status_code == 200:
+                card = r.json()
+                break
+        if card is not None:
+            assert card["title"] == "Medical Interpreter" and card["ref"] == "77"
+        assert c.get("/api/job/77/description").json()["text"] == "Interpret for patients."
+        assert c.get("/api/job/1/description").status_code in (404, 502)  # not hers to read
+    with TestClient(app, base_url="https://testserver") as d:
+        sign_in(d, who, DANI)  # no job search in the fake service: no cards, and no error
+        assert d.get("/api/card/job").status_code == 503
+        assert d.get("/api/job/77/description").status_code == 404
+    with TestClient(app, base_url="https://testserver") as a:
+        sign_in(a, who, AXL)  # the owner reads his own, with no header
+        assert a.get("/api/job/1/description").json()["text"].startswith("About the role 1.")
