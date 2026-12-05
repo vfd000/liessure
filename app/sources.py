@@ -1193,11 +1193,22 @@ _gaps_cache = _TTLCache(6 * 3600)
 
 
 def _jobs_headers(s: Settings) -> dict[str, str]:
-    return {"Authorization": f"Bearer {s.jobs_token}"}
+    h = {"Authorization": f"Bearer {s.jobs_token}"}
+    if s.jobs_on_behalf:
+        h["X-On-Behalf-Of"] = s.jobs_on_behalf
+    return h
 
 
 async def _jobs_get(client: httpx.AsyncClient, s: Settings, path: str, **params: Any) -> Any:
+    """GET from the jobs service, in the reader's own job search. Someone with
+    none gets a 403 there; that's remembered for the cache's life so their
+    feed doesn't ask on every load."""
+    if s.jobs_on_behalf and _jobs_cache.get(("none", s.jobs_on_behalf)):
+        raise Unavailable("no job search for this reader")
     r = await client.get(f"{s.jobs.url}/api{path}", params=params, headers=_jobs_headers(s))
+    if r.status_code == 403 and s.jobs_on_behalf:
+        _jobs_cache.put(("none", s.jobs_on_behalf), True)
+        raise Unavailable("no job search for this reader")
     r.raise_for_status()
     return r.json()
 
@@ -1207,19 +1218,19 @@ def _jobs_link(s: Settings, path: str) -> str:
 
 
 async def _top_jobs(client: httpx.AsyncClient, s: Settings) -> list[dict[str, Any]]:
-    hit = _jobs_cache.get("top")
+    hit = _jobs_cache.get(("top", s.jobs_on_behalf))
     if hit is None:
         hit = await _jobs_get(client, s, "/jobs", status="active", min_score=s.jobs_min_score, limit=30)
-        _jobs_cache.put("top", hit)
+        _jobs_cache.put(("top", s.jobs_on_behalf), hit)
     return hit
 
 
 async def _due_steps(client: httpx.AsyncClient, s: Settings, today: date) -> list[dict[str, Any]]:
     """Applications whose next step is due within two days (or overdue)."""
-    hit = _jobs_cache.get("pipeline")
+    hit = _jobs_cache.get(("pipeline", s.jobs_on_behalf))
     if hit is None:
         hit = await _jobs_get(client, s, "/pipeline")
-        _jobs_cache.put("pipeline", hit)
+        _jobs_cache.put(("pipeline", s.jobs_on_behalf), hit)
     due = []
     for col in ("shortlisted", "applied", "interviewing", "offer"):
         for j in (hit.get("board") or {}).get(col) or []:

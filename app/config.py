@@ -105,8 +105,9 @@ def parse_user_prefs(raw: str, path: str = "") -> dict[str, dict]:
     return prefs
 
 
-# Kinds only the owner sees: they read the owner's own services (jobs, lists, the lab).
-OWNER_ONLY_KINDS = frozenset({"job", "skill", "todo", "telemetry", "session", "exercise", "recommend", "mylab"})
+# Kinds only the owner sees: they read the owner's own services (lists, the lab, skill gaps).
+# Job cards are everyone's: each person's come from their own job search, if they have one.
+OWNER_ONLY_KINDS = frozenset({"skill", "todo", "telemetry", "session", "exercise", "recommend", "mylab"})
 
 # Kinds whose titles never go to the LLM as evidence of what you like.
 UNCURATED_KINDS = frozenset({"job", "skill", "telemetry", "home", "math", "recall", "todo", "trivia", "session", "exercise", "geoquiz", "mylab", "focus"})
@@ -316,6 +317,10 @@ class Settings:
     jobs: Service = field(default_factory=Service)
     jobs_token: str = ""
     jobs_min_score: int = 70
+    # Whose job search to read: "" is the owner's (the service token's own
+    # tenant); anyone else's sub goes as X-On-Behalf-Of, and the jobs service
+    # answers 403 for someone with no job search there.
+    jobs_on_behalf: str = ""
 
     # Grafana on the telemetry LXC (alerts, and Prometheus through its datasource proxy).
     grafana: Service = field(default_factory=Service)
