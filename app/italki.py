@@ -194,7 +194,9 @@ def _hanzi_span(line: str) -> tuple[int, int] | None:
     if not idx:
         return None
     a = idx[0]
-    b = max(k for k, ch in enumerate(line) if _HAS_CJK.match(ch) or ch in _CLOSE) + 1
+    # Closing punctuation counts, but not an apostrophe inside an English word (点 o’clock).
+    b = max(k for k, ch in enumerate(line)
+            if _HAS_CJK.match(ch) or (ch in _CLOSE and not (ch in "’”" and k and line[k - 1].isascii() and line[k - 1].isalpha()))) + 1
     if len(re.findall(r"[A-Za-z]+", line[a:b])) > 2:
         m = _CJK_RUN.search(line)
         return m.start(), m.end()
@@ -238,6 +240,44 @@ def parse_line(line: str) -> Vocab | None:
     return Vocab(hanzi, normalize_pinyin(pinyin), english)
 
 
+def _gloss_split(raw: str) -> list[str]:
+    """A ruby hanzi line split into its glossed items: 去年 last year/今年 this year/明年 next year is three.
+    A slash only splits where English comes before it, so 哪里/哪儿 where and 在+something+上/下/里 stay whole."""
+    pieces = re.split(rf"/(?=\s*[{CJK}])", raw)
+    items, buf = [], ""
+    for n, piece in enumerate(pieces):
+        buf = f"{buf}/{piece}" if buf else piece
+        last = max((k for k, ch in enumerate(piece) if _HAS_CJK.match(ch)), default=-1)
+        if re.search(r"[A-Za-z]{2,}", piece[last + 1:]) or n == len(pieces) - 1:
+            items.append(buf)
+            buf = ""
+    return items
+
+
+def _ruby_cards(raw: str, take) -> list[Vocab]:
+    """Cards from one hanzi line whose pinyin sat on the line above (`take(hanzi)` hands out its syllables).
+    Alternatives joined by = (你叫什么名字？=你的名字是什么？What is your name?) each get the English."""
+    out = []
+    for item in _gloss_split(raw):
+        alts = [a.strip() for a in item.split("=") if a.strip()]
+        if not alts:
+            continue
+        span = _hanzi_span(alts[-1])
+        if not span:
+            continue
+        a, b = span
+        heads = [*alts[:-1], alts[-1][:b]]
+        tail = alts[-1][b:].strip()
+        m = re.match(r"\+\s*([A-Za-z]+)\s+(.*)", tail)  # 怎么+verb how to do: the slot is part of the front
+        if m:
+            heads[-1] = f"{heads[-1]}+{m.group(1)}"
+            tail = m.group(2)
+        english = "; ".join(_parts(tail)) if tail else ""
+        for h in heads:
+            out.append(Vocab(_squeeze(_BULLET.sub("", h)), take(h), english))
+    return out
+
+
 @dataclass
 class Parsed:
     vocab: list[Vocab]
@@ -264,8 +304,8 @@ def parse_notes(text: str) -> Parsed:
 
     Notes exported to PDF (italki's, or a teacher's own) often set pinyin as ruby: the syllables on the
     line(s) *above* the hanzi, broken wherever the layout broke them, and several sentences' pinyin can
-    come before their hanzi lines. Pinyin-only lines are queued, and each hanzi line without pinyin of its
-    own takes one syllable per hanzi from the front of the queue."""
+    come before their hanzi lines. Pinyin-only lines are queued, and the hanzi line under them takes one
+    syllable per hanzi from the front of the queue."""
     text = text.translate(_LOOKALIKE)
     lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").split("\n")]
     vocab: list[Vocab] = []
@@ -292,14 +332,14 @@ def parse_notes(text: str) -> Parsed:
                 i += 1
                 continue
         if queue and _HAS_CJK.search(raw):
-            if cjk_only:
-                vocab.append(Vocab(_squeeze(raw), take(raw), ""))
-                i += 1
-                continue
-            v = parse_line(raw)
-            if v and not v.pinyin and len(v.english.split()) <= 12:
-                v.pinyin = take(v.hanzi)
-                vocab.append(v)
+            # The pinyin line(s) just above belong to this line alone; whatever it doesn't use is set
+            # aside, so a miscount can't shift every card after it.
+            cards = [v for v in _ruby_cards(raw, take) if len(v.english.split()) <= 12]
+            if cards:
+                vocab += cards
+                if queue:
+                    other.append(" ".join(queue))
+                    queue.clear()
                 i += 1
                 continue
         if queue and not _HAS_CJK.search(raw):

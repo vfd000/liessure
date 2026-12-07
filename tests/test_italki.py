@@ -167,3 +167,32 @@ def test_notes_pdf_route(monkeypatch):
         assert c.post("/api/italki/notes/pdf", content=b"not a pdf").status_code == 400
         r = c.post("/api/italki/notes/pdf?dry_run=true", content=b"%PDF-1.7 ...").json()
         assert len(r["vocab"]) == 4 and "id" not in r
+
+
+# Week two's shapes: glossed lists on one line, "=" alternatives, a +verb slot, an apostrophe in English.
+RUBY_LISTS = """ qù nián               jīn nián            mínɡ nián
+去年 last year/今年 this year/明年 next year
+ nǐ jiào shén me mínɡ zi      nǐ de mínɡ zi jiào shì shén me
+你叫什么名字？=你的名字叫/是什么？What is your name?
+zěn me
+怎么+verb how to do
+ nǎ lǐ   nǎ ér
+哪里/哪儿 where
+shànɡ
+上 on/upon
+diǎn
+点 o’clock
+"""
+
+
+def test_ruby_lists_alternatives_and_slots():
+    got = [(v.hanzi, v.pinyin, v.english) for v in italki.parse_notes(RUBY_LISTS).vocab]
+    assert got == [
+        ("去年", "qù nián", "last year"), ("今年", "jīn nián", "this year"), ("明年", "míng nián", "next year"),
+        ("你叫什么名字？", "nǐ jiào shén me míng zi", "What is your name?"),
+        ("你的名字叫/是什么？", "nǐ de míng zi jiào shì shén me", "What is your name?"),
+        ("怎么+verb", "zěn me", "how to do"),
+        ("哪里/哪儿", "nǎ lǐ nǎ ér", "where"),
+        ("上", "shàng", "on; upon"),     # "on" is English here, not pinyin; the queue doesn't drift
+        ("点", "diǎn", "o’clock"),
+    ]
