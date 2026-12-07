@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import dataclasses
 
-from . import auth, avoid, curator, focus, geoquiz, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources
+from . import auth, avoid, curator, focus, geoquiz, ise, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources, tones
 from .config import LESSON_LABELS
 from .config import KINDS, MAX_PER_LOAD, OWNER_ONLY_KINDS, RECALL_KINDS, Settings
 from .store import Store
@@ -142,6 +142,13 @@ class FlashIn(BaseModel):
 
 class FromCard(BaseModel):
     card: dict = Field(...)
+
+
+class LessonNotesIn(BaseModel):
+    text: str = Field(min_length=1, max_length=50_000)
+    lesson: str = Field("", max_length=120)   # "Sylvia, 30 Nov": how the notes are listed
+    concepts: bool = True                     # also ask the LLM for grammar and usage cards
+    dry_run: bool = False                     # read the notes and say what would be made, change nothing
 
 
 class CardToTodo(BaseModel):
@@ -383,7 +390,11 @@ def create_app(
         user = request.state.user
         return {"user": user, "name": request.state.name, "owner": user == auth.OWNER,
                 "sso": sso is not None, "lang": prefs_for(user).get("lang", "en"),
-                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token)}
+                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token),
+                "tone_check": tone_check_on()}
+
+    def tone_check_on() -> bool:
+        return bool(settings.ise_app_id and settings.ise_api_key and settings.ise_api_secret)
 
     def prefs_for(user: str) -> dict:
         return settings.user_prefs.get(settings.owner_sub if user == auth.OWNER else user, {}) or {}
@@ -1072,6 +1083,115 @@ def create_app(
         deck = store.deck_by_name(name, user) or store.add_deck(name, user, source="feed")
         store.add_flashcards(deck, made, user)
         return {"deck": deck, "made": [{"front": f, "back": b} for f, b in made]}
+
+    # ---------------------------------------------------------- italki lesson notes (italki.py)
+    ITALKI_VOCAB, ITALKI_CONCEPTS = "italki vocabulary", "italki grammar"
+
+    @app.post("/api/italki/notes")
+    async def italki_notes(request: Request, body: LessonNotesIn):
+        """A teacher's notes, pasted: vocabulary cards (hanzi / pinyin + English) and, with the LLM, concept cards.
+
+        Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
+        return await import_notes(request, body)
+
+    @app.post("/api/tones/check")
+    async def tone_check(request: Request, hanzi: str = Query(..., max_length=200),
+                         pinyin: str = Query("", max_length=400)):
+        """One spoken try at a Chinese card: the raw body is 16 kHz, 16-bit mono PCM. iFlytek says which
+        syllables' tones were wrong; the answer names each one and the tone it should be."""
+        if not tone_check_on():
+            raise HTTPException(503, "the tone check isn't set up (no iFlytek keys)")
+        pcm = await request.body()
+        if len(pcm) < 16000:  # under half a second
+            raise HTTPException(400, "that recording is too short")
+        try:
+            xml = await ise.assess(settings.ise_app_id, settings.ise_api_key, settings.ise_api_secret,
+                                   hanzi, pcm, host=settings.ise_host)
+            sylls, scores = ise.syllables(xml)
+        except ise.ISEError as e:
+            raise HTTPException(502, str(e))
+        except Exception as e:  # network, bad XML
+            log.warning("tone check failed: %s", e)
+            raise HTTPException(502, "the tone check didn't answer")
+        # The card's own pinyin when it lines up; otherwise the one iFlytek read the hanzi with.
+        py = italki.normalize_pinyin(pinyin)
+        if len(italki.tones(py)) != len(sylls):
+            py = " ".join(italki.normalize_pinyin(x.symbol) for x in sylls)
+        misses = tones.feedback(hanzi, py, ise.heard_tones(sylls))
+        missed = [i + 1 for i, x in enumerate(sylls) if x.status == "missed"]
+        return {"summary": tones.summary(misses), "misses": [m.__dict__ | {"say": m.say()} for m in misses],
+                "missed": missed, "finals_off": [i + 1 for i, x in enumerate(sylls) if x.final_wrong],
+                "scores": scores, "pinyin": py}
+
+    @app.post("/api/italki/notes/pdf")
+    async def italki_notes_pdf(request: Request, lesson: str = Query("", max_length=120),
+                               concepts: bool = Query(True), dry_run: bool = Query(False)):
+        """The notes as a PDF (the raw request body): read with pdftotext's layout mode, which keeps pinyin
+        set above its hanzi on the line just before it, then made into cards as pasted notes are."""
+        data = await request.body()
+        if not data.startswith(b"%PDF") or len(data) > 20 * 2 ** 20:
+            raise HTTPException(400, "send a PDF (up to 20 MB) as the request body")
+        try:
+            text = await asyncio.to_thread(italki.pdf_text, data)
+        except (OSError, ValueError) as e:
+            raise HTTPException(400, f"couldn't read that PDF: {e}")
+        if not text.strip():
+            raise HTTPException(400, "no text in that PDF (a scan needs OCR first)")
+        return await import_notes(request, LessonNotesIn(text=text[:50_000], lesson=lesson, concepts=concepts,
+                                                         dry_run=dry_run))
+
+    async def import_notes(request: Request, body: LessonNotesIn) -> dict:
+        user = request.state.user
+        parsed = italki.parse_notes(body.text)
+        vdeck = store.deck_by_name(ITALKI_VOCAB, user)
+        cdeck = store.deck_by_name(ITALKI_CONCEPTS, user)
+        vocab = italki.dedupe(parsed.vocab, store.deck_fronts(vdeck, user) if vdeck else set())
+        concepts: list[tuple[str, str]] = []
+        note = ""
+        if body.concepts and settings.curator_enabled:
+            try:
+                made = await italki.concepts_from(request.app.state.client, settings_for(user), body.text)
+            except httpx.HTTPError as e:
+                made, note = [], f"no concept cards: the LLM didn't answer ({type(e).__name__})"
+            known = {italki.key(f) for f in (store.deck_fronts(cdeck, user) if cdeck else set())}
+            for f, b in made:
+                if italki.key(f) not in known:
+                    known.add(italki.key(f))
+                    concepts.append((f, b))
+        elif body.concepts:
+            note = "no concept cards: the LLM isn't set up"
+        out = {
+            "vocab": [{"hanzi": v.hanzi, "pinyin": v.pinyin, "english": v.english} for v in vocab],
+            "concepts": [{"front": f, "back": b} for f, b in concepts],
+            "skipped": len(parsed.vocab) - len(vocab), "unread_lines": parsed.other[:40],
+        }
+        if note:
+            out["note"] = note
+        if body.dry_run:
+            return out
+        if vocab:
+            vdeck = vdeck or store.add_deck(ITALKI_VOCAB, user, source="italki")
+            store.add_flashcards(vdeck, [v.card() for v in vocab], user)
+        if concepts:
+            cdeck = cdeck or store.add_deck(ITALKI_CONCEPTS, user, source="italki")
+            store.add_flashcards(cdeck, concepts, user)
+        out["id"] = store.add_lesson_notes(body.text, user, "italki", body.lesson.strip(), len(vocab), len(concepts))
+        return out
+
+    @app.get("/api/italki/notes")
+    async def italki_notes_list(request: Request, limit: int = Query(20, ge=1, le=200)):
+        """The notes kept so far, newest first (text cut to a preview)."""
+        rows = store.lesson_notes(request.state.user, "italki", limit)
+        for r in rows:
+            r["preview"] = r.pop("text")[:300]
+        return {"notes": rows}
+
+    @app.get("/api/italki/notes/{note_id}")
+    async def italki_note(request: Request, note_id: int):
+        row = store.lesson_note(note_id, request.state.user)
+        if not row or row["source"] != "italki":
+            raise HTTPException(404, "no such notes")
+        return row
 
     @app.post("/api/todo/from-card")
     async def todo_from_card(request: Request, body: CardToTodo):
