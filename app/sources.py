@@ -1938,6 +1938,7 @@ SOURCES: dict[str, Callable[[httpx.AsyncClient, Settings, random.Random], Awaita
     "flashcard": bite,  # served by main.py from the person's decks
     "mylab": bite,  # served by main.py from its pool (mylab.py)
     "focus": bite,  # served by main.py from the reader's own pool (focus.py)
+    "practice": bite,  # served by main.py from Practice, as the reader (practice.py)
 }
 
 
@@ -1973,4 +1974,5 @@ def configured(s: Settings) -> dict[str, bool]:
         "exercise": True,
         "recommend": bool(s.jellyseerr_url and s.jellyseerr_api_key and s.jellyfin.url and s.jellyfin_token),  # owner only; the Exercises list and the activity tracker are optional  # Jeopardy! clues, downloaded to the data volume on first use (jeopardy.py)
         "flashcard": True,  # only for people with flashcards due (main.kinds_for)
+        "practice": bool(s.practice_api and s.language_practice_url),  # for readers signed in since (main.kinds_for)
     }

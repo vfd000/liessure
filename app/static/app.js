@@ -27,7 +27,10 @@ const UI = {
     "No decks yet: make one or import one.": "Aún no hay mazos: crea o importa uno.", "Delete deck": "Borrar mazo",
     "cards": "tarjetas", "due": "pendientes", "Added.": "Añadida.", "Importing…": "Importando…",
     "Imported": "Importadas", "Couldn't import that": "No se pudo importar",
-    "Teacher's notes (italki)": "Notas de la profesora (italki)", "Paste the notes from the lesson chat": "Pega las notas del chat de la clase",
+    "Teacher's notes (to Practice)": "Notas de la profesora (a Practice)", "Paste the notes from the lesson chat": "Pega las notas del chat de la clase",
+    "About the class (optional)": "Sobre la clase (opcional)", "Send notes": "Enviar notas", "Send PDF": "Enviar PDF",
+    "Sent to Practice as a draft. Review it there to make the cards.": "Enviado a Practice como borrador. Revísalo allí para hacer las tarjetas.",
+    "Open Practice": "Abrir Practice", "Sending…": "Enviando…",
     "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "Hear it": "Escuchar", "Say it": "Decirlo", "Checking…": "Revisando…",
     "Listening…": "Escuchando…", "No microphone": "Sin micrófono", "Missed syllable": "Faltó la sílaba",
     "Couldn't check that": "No se pudo revisar", "Cards from PDF": "Tarjetas desde PDF", "already in the deck": "ya en el mazo",
@@ -519,8 +522,10 @@ function renderFlash(c, cardEl) {
   const grade = async (good) => {
     row.querySelectorAll("button").forEach((b) => { b.disabled = true; });
     try {
-      const r = await fetch(`/api/flashcards/${c.flash.id}/grade`, { method: "POST",
-        headers: { "content-type": "application/json" }, body: JSON.stringify({ good }) });
+      const pr = String(c.flash.id).startsWith("pr:");
+      const r = await fetch(pr ? "/api/practice/grade" : `/api/flashcards/${c.flash.id}/grade`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(pr ? { id: c.flash.id, good } : { good }) });
+      if (!r.ok) throw new Error(String(r.status));
       const g = await r.json();
       const days = Math.max(0, Math.round((g.due * 1000 - Date.now()) / 86400000));
       result.textContent = good ? `${t("Next in")} ${days} ${t(days === 1 ? "day" : "days")}` : t("Back in a few minutes");
@@ -534,7 +539,8 @@ function renderFlash(c, cardEl) {
   row.append(again, good);
   showBtn.onclick = () => { back.hidden = false; row.hidden = false; showBtn.remove(); report(c, "play"); };
   box.append(showBtn, back, row, result);
-  if (/[\u3400-\u9fff]/.test(c.title)) box.append(toneRow(c.title, (c.flash.back || "").split("\n")[0]));
+  if (c.flash.hanzi) box.append(toneRow(c.flash.hanzi, c.flash.pinyin || ""));
+  else if (/[\u3400-\u9fff]/.test(c.title)) box.append(toneRow(c.title, (c.flash.back || "").split("\n")[0]));
   return box;
 }
 
@@ -649,8 +655,8 @@ const deckDialog = (() => {
     <h3 class="sub add-h"></h3><div class="quiz-row"><select class="add-deck"></select></div>
     <div class="quiz-row"><input class="front" maxlength="2000"><input class="back" maxlength="4000"><button type="button" class="add-card"></button></div>
     <h3 class="sub imp-h"></h3><div class="quiz-row"><input type="file" class="file" accept=".csv,.tsv,.txt,.apkg,.colpkg"><button type="button" class="imp"></button></div>
-    <h3 class="sub itk-h"></h3><textarea class="itk-notes" rows="5" maxlength="50000"></textarea>
-    <div class="quiz-row"><input class="itk-lesson" maxlength="120"><button type="button" class="itk"></button></div>
+    <h3 class="sub itk-h"></h3><textarea class="itk-notes" rows="5" maxlength="200000"></textarea>
+    <div class="quiz-row"><input class="itk-lesson" maxlength="4000"><button type="button" class="itk"></button></div>
     <div class="quiz-row"><input type="file" class="itk-pdf" accept=".pdf,application/pdf"><button type="button" class="itk-up"></button></div>
     <p class="why status"></p></form>`;
   document.body.append(d);
@@ -672,11 +678,11 @@ async function openDecks() {
   $(".add-card").textContent = t("Add");
   $(".imp-h").textContent = t("Import (CSV, Quizlet export, Anki .apkg)");
   $(".imp").textContent = t("Import");
-  $(".itk-h").textContent = t("Teacher's notes (italki)");
+  $(".itk-h").textContent = t("Teacher's notes (to Practice)");
   $(".itk-notes").placeholder = t("Paste the notes from the lesson chat");
-  $(".itk-lesson").placeholder = t("Lesson (optional)");
-  $(".itk").textContent = t("Make cards");
-  $(".itk-up").textContent = t("Cards from PDF");
+  $(".itk-lesson").placeholder = t("About the class (optional)");
+  $(".itk").textContent = t("Send notes");
+  $(".itk-up").textContent = t("Send PDF");
   const status = $(".status");
   const refresh = async () => {
     const decks = (await (await fetch("/api/decks")).json()).decks;
@@ -732,28 +738,32 @@ async function openDecks() {
     status.textContent = r.ok ? `${t("Imported")} ${j.cards} ${t("cards")}` : (j.detail || t("Couldn't import that"));
     refresh();
   };
+  // Lesson cards live in Practice: notes go there as a draft lesson, reviewed and published there.
   const itkDone = async (r) => {
     const j = await r.json().catch(() => ({}));
     if (r.ok) {
-      status.textContent = `${t("Imported")} ${j.vocab.length + j.concepts.length} ${t("cards")}` +
-        (j.skipped ? ` (${j.skipped} ${t("already in the deck")})` : "") + (j.note ? `. ${j.note}` : "");
+      status.replaceChildren(t("Sent to Practice as a draft. Review it there to make the cards.") + " ");
+      const a = el("a", "", t("Open Practice"));
+      a.href = j.review;
+      a.target = "_blank";
+      a.rel = "noopener";
+      status.append(a);
       $(".itk-notes").value = $(".itk-lesson").value = "";
     } else status.textContent = j.detail || t("Couldn't import that");
-    refresh();
   };
   $(".itk").onclick = async () => {
     const text = $(".itk-notes").value.trim();
     if (!text) return;
-    status.textContent = t("Importing…");
-    await itkDone(await fetch("/api/italki/notes", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, lesson: $(".itk-lesson").value.trim() }) }));
+    status.textContent = t("Sending…");
+    await itkDone(await fetch("/api/practice/notes", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text, description: $(".itk-lesson").value.trim() }) }));
   };
   $(".itk-up").onclick = async () => {
     const f = $(".itk-pdf").files[0];
     if (!f) return;
-    status.textContent = t("Importing…");
-    await itkDone(await fetch("/api/italki/notes/pdf?" + new URLSearchParams({ lesson: $(".itk-lesson").value.trim() }),
-      { method: "POST", body: f }));
+    status.textContent = t("Sending…");
+    await itkDone(await fetch("/api/practice/notes/pdf?" + new URLSearchParams({
+      description: $(".itk-lesson").value.trim(), filename: f.name }), { method: "POST", body: f }));
   };
   status.textContent = "";
   await refresh().catch(() => {});

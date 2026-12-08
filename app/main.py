@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import dataclasses
 
-from . import auth, avoid, curator, focus, geoquiz, ise, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources, tones
+from . import auth, avoid, curator, focus, geoquiz, ise, italki, mylab, exercise, flashcards, lessons, lyrics, practice, profile, reader, recommend, sources, tones
 from .config import LESSON_LABELS
 from .config import KINDS, MAX_PER_LOAD, OWNER_ONLY_KINDS, RECALL_KINDS, Settings
 from .store import Store
@@ -144,11 +144,15 @@ class FromCard(BaseModel):
     card: dict = Field(...)
 
 
-class LessonNotesIn(BaseModel):
-    text: str = Field(min_length=1, max_length=50_000)
-    lesson: str = Field("", max_length=120)   # "Sylvia, 30 Nov": how the notes are listed
-    concepts: bool = True                     # also ask the LLM for grammar and usage cards
-    dry_run: bool = False                     # read the notes and say what would be made, change nothing
+class PracticeNotesIn(BaseModel):
+    text: str = Field(min_length=1, max_length=200_000)
+    description: str = Field("", max_length=4000)  # "class 3 with Sylvia: food": a hint, never a source of words
+    language: str = Field("zh", max_length=8)
+
+
+class PracticeGrade(BaseModel):
+    id: str = Field(min_length=4, max_length=400)  # "pr:<language>:<Practice's card id>"
+    good: bool
 
 
 class CardToTodo(BaseModel):
@@ -269,6 +273,9 @@ def create_app(
     app.state.profiles = profiles
     sso = auth.SSO(settings, store) if settings.sso_enabled else None
     app.state.sso = sso
+    # Lesson cards live in Practice; with this on, the feed shows them and Again / Good land there.
+    prac = (practice.Practice(settings.language_practice_url, sso)
+            if sso and settings.practice_api and settings.language_practice_url else None)
 
     # Public without a session: health, sign-in itself, and the page's static code (no data in it).
     PUBLIC = ("/healthz", "/auth/", "/app.js", "/style.css", "/sw.js", "/icon.svg", "/manifest.webmanifest")
@@ -476,6 +483,8 @@ def create_app(
             kinds.discard("flashcard")
         if not store.focuses(user):
             kinds.discard("focus")
+        if prac is None or not store.get_oauth(user):
+            kinds.discard("practice")
         return kinds
 
     async def one(client: httpx.AsyncClient, kind: str, rng: random.Random, user: str = auth.OWNER) -> dict | None:
@@ -550,6 +559,19 @@ def create_app(
             card = await with_video_blurb(client, card, user)
         return await in_their_language(client, card, user)
 
+    async def practice_card(client: httpx.AsyncClient, user: str, rng: random.Random) -> dict | None:
+        """Practice's next due question in a language the reader is learning (the current one most often)."""
+        s = await profiles.get(client) if user == auth.OWNER else settings_for(user)
+        langs = [(lang, code) for lang, code in s.languages_learning if code in practice.CARD_LANGUAGES]
+        if not langs or prac is None:
+            return None
+        lang, code = langs[0] if len(langs) == 1 or rng.random() < 0.67 else rng.choice(langs[1:])
+        try:
+            return await prac.card(client, user, code, lang)
+        except (practice.NotLinked, practice.PracticeError, httpx.HTTPError, KeyError, ValueError) as e:
+            log.info("practice card for %s: %s", user, type(e).__name__)
+            return None
+
     async def _one_raw(client: httpx.AsyncClient, kind: str, rng: random.Random, user: str = auth.OWNER) -> dict | None:
         if kind not in kinds_for(user):
             return None
@@ -558,6 +580,8 @@ def create_app(
             return sources.recall_card(row).to_dict() if row else None
         if kind == "career":
             return await own_career(client, user, rng)
+        if kind == "practice":
+            return await practice_card(client, user, rng)
         if kind == "flashcard":
             row = store.next_flashcard(user)
             return flashcards.card_for(row, LESSON_LABELS.get(prefs_for(user).get("lang", ""), {})) if row else None
@@ -1084,15 +1108,68 @@ def create_app(
         store.add_flashcards(deck, made, user)
         return {"deck": deck, "made": [{"front": f, "back": b} for f, b in made]}
 
-    # ---------------------------------------------------------- italki lesson notes (italki.py)
-    ITALKI_VOCAB, ITALKI_CONCEPTS = "italki vocabulary", "italki grammar"
+    # ---------------------------------------------------------- lessons live in Practice (practice.py)
+    def need_practice() -> practice.Practice:
+        if prac is None:
+            raise HTTPException(503, "Practice isn't connected here (LANGUAGE_PRACTICE_API is off)")
+        return prac
 
-    @app.post("/api/italki/notes")
-    async def italki_notes(request: Request, body: LessonNotesIn):
-        """A teacher's notes, pasted: vocabulary cards (hanzi / pinyin + English) and, with the LLM, concept cards.
+    async def to_practice(call) -> dict:
+        try:
+            return await call
+        except practice.NotLinked:
+            raise HTTPException(401, "sign out and back in to Liessure once, so it can reach Practice as you")
+        except practice.PracticeError as e:
+            raise HTTPException(400, str(e))
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"Practice didn't answer ({type(e).__name__})")
 
-        Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
-        return await import_notes(request, body)
+    @app.post("/api/practice/grade")
+    async def practice_grade(request: Request, g: PracticeGrade):
+        """Again or Good on a Practice card from the feed, onto Practice's own schedule."""
+        _, code, card_id = (g.id.split(":", 2) + ["", ""])[:3]
+        if _ != "pr" or not card_id:
+            raise HTTPException(400, "not a Practice card")
+        return await to_practice(need_practice().rate(request.app.state.client, request.state.user, code, card_id, g.good))
+
+    @app.post("/api/practice/notes")
+    async def practice_notes(request: Request, body: PracticeNotesIn):
+        """A teacher's notes, pasted, to Practice: they come back as a draft lesson to review there."""
+        return await to_practice(need_practice().send_notes(
+            request.app.state.client, request.state.user, body.language, text=body.text, description=body.description))
+
+    @app.post("/api/practice/notes/pdf")
+    async def practice_notes_pdf(request: Request, language: str = Query("zh", max_length=8),
+                                 description: str = Query("", max_length=4000), filename: str = Query("", max_length=200)):
+        """The notes as a PDF (the raw request body), to Practice as a draft lesson."""
+        data = await request.body()
+        if not data.startswith(b"%PDF") or len(data) > 15 * 2 ** 20:
+            raise HTTPException(400, "send a PDF (up to 15 MB) as the request body")
+        return await to_practice(need_practice().send_notes(
+            request.app.state.client, request.state.user, language, pdf=data, filename=filename, description=description))
+
+    @app.get("/api/practice/status")
+    async def practice_status(request: Request):
+        """Whether Practice cards can show for this reader, and where to review drafts."""
+        on = prac is not None
+        return {"on": on, "linked": bool(on and store.get_oauth(request.state.user)),
+                "url": prac.web_url if prac else settings.language_practice_url}
+
+    # Notes imported by the retired italki importer stay readable.
+    @app.get("/api/italki/notes")
+    async def italki_notes_list(request: Request, limit: int = Query(20, ge=1, le=200)):
+        """The notes kept so far, newest first (text cut to a preview)."""
+        rows = store.lesson_notes(request.state.user, "italki", limit)
+        for r in rows:
+            r["preview"] = r.pop("text")[:300]
+        return {"notes": rows}
+
+    @app.get("/api/italki/notes/{note_id}")
+    async def italki_note(request: Request, note_id: int):
+        row = store.lesson_note(note_id, request.state.user)
+        if not row or row["source"] != "italki":
+            raise HTTPException(404, "no such notes")
+        return row
 
     @app.post("/api/tones/check")
     async def tone_check(request: Request, hanzi: str = Query(..., max_length=200),
@@ -1122,76 +1199,6 @@ def create_app(
         return {"summary": tones.summary(misses), "misses": [m.__dict__ | {"say": m.say()} for m in misses],
                 "missed": missed, "finals_off": [i + 1 for i, x in enumerate(sylls) if x.final_wrong],
                 "scores": scores, "pinyin": py}
-
-    @app.post("/api/italki/notes/pdf")
-    async def italki_notes_pdf(request: Request, lesson: str = Query("", max_length=120),
-                               concepts: bool = Query(True), dry_run: bool = Query(False)):
-        """The notes as a PDF (the raw request body): read with pdftotext's layout mode, which keeps pinyin
-        set above its hanzi on the line just before it, then made into cards as pasted notes are."""
-        data = await request.body()
-        if not data.startswith(b"%PDF") or len(data) > 20 * 2 ** 20:
-            raise HTTPException(400, "send a PDF (up to 20 MB) as the request body")
-        try:
-            text = await asyncio.to_thread(italki.pdf_text, data)
-        except (OSError, ValueError) as e:
-            raise HTTPException(400, f"couldn't read that PDF: {e}")
-        if not text.strip():
-            raise HTTPException(400, "no text in that PDF (a scan needs OCR first)")
-        return await import_notes(request, LessonNotesIn(text=text[:50_000], lesson=lesson, concepts=concepts,
-                                                         dry_run=dry_run))
-
-    async def import_notes(request: Request, body: LessonNotesIn) -> dict:
-        user = request.state.user
-        parsed = italki.parse_notes(body.text)
-        vdeck = store.deck_by_name(ITALKI_VOCAB, user)
-        cdeck = store.deck_by_name(ITALKI_CONCEPTS, user)
-        vocab = italki.dedupe(parsed.vocab, store.deck_fronts(vdeck, user) if vdeck else set())
-        concepts: list[tuple[str, str]] = []
-        note = ""
-        if body.concepts and settings.curator_enabled:
-            try:
-                made = await italki.concepts_from(request.app.state.client, settings_for(user), body.text)
-            except httpx.HTTPError as e:
-                made, note = [], f"no concept cards: the LLM didn't answer ({type(e).__name__})"
-            known = {italki.key(f) for f in (store.deck_fronts(cdeck, user) if cdeck else set())}
-            for f, b in made:
-                if italki.key(f) not in known:
-                    known.add(italki.key(f))
-                    concepts.append((f, b))
-        elif body.concepts:
-            note = "no concept cards: the LLM isn't set up"
-        out = {
-            "vocab": [{"hanzi": v.hanzi, "pinyin": v.pinyin, "english": v.english} for v in vocab],
-            "concepts": [{"front": f, "back": b} for f, b in concepts],
-            "skipped": len(parsed.vocab) - len(vocab), "unread_lines": parsed.other[:40],
-        }
-        if note:
-            out["note"] = note
-        if body.dry_run:
-            return out
-        if vocab:
-            vdeck = vdeck or store.add_deck(ITALKI_VOCAB, user, source="italki")
-            store.add_flashcards(vdeck, [v.card() for v in vocab], user)
-        if concepts:
-            cdeck = cdeck or store.add_deck(ITALKI_CONCEPTS, user, source="italki")
-            store.add_flashcards(cdeck, concepts, user)
-        out["id"] = store.add_lesson_notes(body.text, user, "italki", body.lesson.strip(), len(vocab), len(concepts))
-        return out
-
-    @app.get("/api/italki/notes")
-    async def italki_notes_list(request: Request, limit: int = Query(20, ge=1, le=200)):
-        """The notes kept so far, newest first (text cut to a preview)."""
-        rows = store.lesson_notes(request.state.user, "italki", limit)
-        for r in rows:
-            r["preview"] = r.pop("text")[:300]
-        return {"notes": rows}
-
-    @app.get("/api/italki/notes/{note_id}")
-    async def italki_note(request: Request, note_id: int):
-        row = store.lesson_note(note_id, request.state.user)
-        if not row or row["source"] != "italki":
-            raise HTTPException(404, "no such notes")
-        return row
 
     @app.post("/api/todo/from-card")
     async def todo_from_card(request: Request, body: CardToTodo):
