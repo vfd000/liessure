@@ -80,7 +80,7 @@ class SSO:
         state, verifier, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(48), secrets.token_urlsafe(16)
         self.pending[state] = (verifier, now, app_challenge)
         q = {"response_type": "code", "client_id": self.s.zitadel_client_id, "redirect_uri": self.redirect_uri,
-             "scope": "openid profile email", "state": state, "nonce": nonce,
+             "scope": "openid profile email" + (" offline_access" if self.s.practice_api else ""), "state": state, "nonce": nonce,
              "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256"}
         return meta["authorization_endpoint"] + "?" + urlencode(q)
 
@@ -98,8 +98,9 @@ class SSO:
             "grant_type": "authorization_code", "code": params.get("code", ""), "redirect_uri": self.redirect_uri,
             "code_verifier": pend[0]})
         r.raise_for_status()
+        tok = r.json()
         r2 = await client.get(meta["userinfo_endpoint"], timeout=15,
-                              headers={"Authorization": "Bearer " + r.json()["access_token"]})
+                              headers={"Authorization": "Bearer " + tok["access_token"]})
         r2.raise_for_status()
         info = r2.json()
         sub = str(info.get("sub", ""))
@@ -109,6 +110,8 @@ class SSO:
         session = {"sub": sub, "user": self.user_key(sub),
                    "name": info.get("given_name") or info.get("name") or info.get("preferred_username") or "",
                    "exp": time.time() + SESSION_TTL}
+        if self.s.practice_api:
+            self._keep_tokens(session["user"], sub, tok)
         log.info("signed in: %s%s", info.get("preferred_username") or sub, " (app)" if pend[2] else "")
         if pend[2]:
             # The browser tab doesn't keep the session: the app redeems this ticket in its own WebView.
@@ -118,6 +121,40 @@ class SSO:
             self.tickets[token_hash(ticket)] = (pend[2], session, now)
             return "app:" + ticket, session
         return self._start(session), session
+
+    def _keep_tokens(self, user: str, sub: str, tok: dict[str, Any]) -> None:
+        """The reader's own tokens, kept so Practice can be called as them (practice.py). Practice checks
+        the token itself (signature, which app it was issued to, and its own list of people), so a card
+        from Practice is always the reader's own, never someone else's through Liessure."""
+        self.store.put_oauth(user, sub, str(tok.get("access_token", "")), str(tok.get("refresh_token", "")),
+                             time.time() + float(tok.get("expires_in", 300)))
+
+    async def access_token(self, client: httpx.AsyncClient, user: str) -> str | None:
+        """A live access token for this reader, refreshed when it's near expiry; None when there isn't one
+        (signed in before this was on, or the refresh was refused: signing in again fixes both)."""
+        row = self.store.get_oauth(user)
+        if not row:
+            return None
+        if row["exp"] - time.time() > 60:
+            return row["access"]
+        if not row["refresh"]:
+            return None
+        meta = await self._discover(client)
+        basic = base64.b64encode(f"{quote(self.s.zitadel_client_id)}:{quote(self.s.zitadel_client_secret)}".encode()).decode()
+        try:
+            r = await client.post(meta["token_endpoint"], timeout=15, headers={"Authorization": "Basic " + basic},
+                                  data={"grant_type": "refresh_token", "refresh_token": row["refresh"]})
+        except httpx.HTTPError as e:
+            log.warning("token refresh for %s: %s", user, type(e).__name__)
+            return None
+        if r.status_code != 200:
+            log.warning("token refresh for %s refused (%s); they need to sign in again", user, r.status_code)
+            self.store.delete_oauth(user)
+            return None
+        tok = r.json()
+        tok.setdefault("refresh_token", row["refresh"])  # not every refresh rotates it
+        self._keep_tokens(user, row["sub"], tok)
+        return tok["access_token"]
 
     def _start(self, session: dict[str, Any]) -> str:
         token = secrets.token_urlsafe(32)

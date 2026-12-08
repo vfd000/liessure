@@ -1,12 +1,4 @@
-import json
-
-import httpx
-
 from app import italki
-from app.store import Store
-from app.main import create_app
-from fastapi.testclient import TestClient
-from tests.test_app import fake_backend, full_settings, make_client
 
 NOTES = """Lesson notes 1 Dec
 1. 你好 nǐ hǎo hello
@@ -62,54 +54,8 @@ def test_dedupe_against_the_deck():
     assert [v.hanzi for v in italki.dedupe(vs, {"再见。"})] == ["你好"]
 
 
-def test_notes_api_without_llm_makes_vocab_cards_once():
-    with make_client(full_settings()) as c:
-        dry = c.post("/api/italki/notes", json={"text": NOTES, "dry_run": True}).json()
-        assert len(dry["vocab"]) == 7 and "id" not in dry
-        assert dry["note"] == "no concept cards: the LLM isn't set up"
-        assert not c.get("/api/decks").json()["decks"]  # a dry run changes nothing
-
-        r = c.post("/api/italki/notes", json={"text": NOTES, "lesson": "Sylvia, 30 Nov"}).json()
-        assert len(r["vocab"]) == 7 and r["id"]
-        decks = {d["name"]: d for d in c.get("/api/decks").json()["decks"]}
-        assert "italki vocabulary" in decks and "italki grammar" not in decks
-
-        again = c.post("/api/italki/notes", json={"text": NOTES}).json()
-        assert again["vocab"] == [] and again["skipped"] == 7  # the same notes twice make nothing new
-
-        listed = c.get("/api/italki/notes").json()["notes"]
-        assert [n["lesson"] for n in listed][-1] == "Sylvia, 30 Nov" and listed[-1]["vocab"] == 7
-        full = c.get(f"/api/italki/notes/{r['id']}").json()
-        assert full["text"] == NOTES
-        assert c.get("/api/italki/notes/999").status_code == 404
 
 
-def test_notes_api_with_llm_makes_concept_cards():
-    calls = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path != "/v1/chat/completions":
-            return fake_backend(request)
-        body = json.loads(request.content)
-        calls.append(body)
-        assert body["messages"][0]["content"] == italki.CONCEPT_SYSTEM
-        out = {"cards": [
-            {"front": "What does 了 after a verb show?", "back": "The action is complete. 我吃了 wǒ chī le: I ate."},
-            {"front": "", "back": "dropped: no front"},
-        ]}
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out)}}]})
-
-    s = full_settings(llm_url="http://llm.test", llm_key="llmk")
-    app = create_app(s, transport=httpx.MockTransport(handler), store=Store(":memory:"), run_curator=False)
-    with TestClient(app) as c:
-        r = c.post("/api/italki/notes", json={"text": NOTES}).json()
-        assert r["concepts"] == [{"front": "What does 了 after a verb show?",
-                                  "back": "The action is complete. 我吃了 wǒ chī le: I ate."}]
-        assert "<notes>" in calls[0]["messages"][1]["content"]
-        decks = {d["name"] for d in c.get("/api/decks").json()["decks"]}
-        assert decks == {"italki vocabulary", "italki grammar"}
-        # The same concept again isn't added twice.
-        assert c.post("/api/italki/notes", json={"text": NOTES}).json()["concepts"] == []
 
 
 def test_spoken_tones_follow_sandhi():
@@ -161,12 +107,6 @@ def test_ruby_pinyin_from_a_pdf_layout():
     assert p.other == ["26.12.1 Notes"]
 
 
-def test_notes_pdf_route(monkeypatch):
-    monkeypatch.setattr(italki, "pdf_text", lambda data: RUBY)
-    with make_client(full_settings()) as c:
-        assert c.post("/api/italki/notes/pdf", content=b"not a pdf").status_code == 400
-        r = c.post("/api/italki/notes/pdf?dry_run=true", content=b"%PDF-1.7 ...").json()
-        assert len(r["vocab"]) == 4 and "id" not in r
 
 
 # Week two's shapes: glossed lists on one line, "=" alternatives, a +verb slot, an apostrophe in English.

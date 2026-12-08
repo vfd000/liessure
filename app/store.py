@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS math_attempts (   -- every math card answered: right,
     ts REAL NOT NULL, ref TEXT NOT NULL, topic TEXT NOT NULL, correct INTEGER NOT NULL,
     tries INTEGER NOT NULL, revealed INTEGER NOT NULL, user TEXT NOT NULL DEFAULT 'owner'
 );
+CREATE TABLE IF NOT EXISTS oauth_tokens (     -- the reader's own Zitadel tokens, to call Practice as them
+    user TEXT PRIMARY KEY, sub TEXT NOT NULL, access TEXT NOT NULL, refresh TEXT NOT NULL DEFAULT '',
+    exp REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (          -- signed-in browsers: sha256 of the cookie token
     token_hash TEXT PRIMARY KEY, sub TEXT NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
     exp REAL NOT NULL
@@ -175,6 +179,21 @@ class Store:
     def delete_session(self, token_hash: str) -> None:
         with self._lock, self._db:
             self._db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    # --- the reader's own OAuth tokens (auth.SSO.access_token), so Practice sees them, not Liessure
+    def put_oauth(self, user: str, sub: str, access: str, refresh: str, exp: float) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO oauth_tokens (user, sub, access, refresh, exp) VALUES (?, ?, ?, ?, ?)",
+                             (user, sub, access, refresh, exp))
+
+    def get_oauth(self, user: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM oauth_tokens WHERE user = ?", (user,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_oauth(self, user: str) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM oauth_tokens WHERE user = ?", (user,))
 
     # --- recall: quiz questions about cards you opened, spaced out
     def remember_card(self, kind: str, ref: str, title: str, subtitle: str, text: str, url: str,

@@ -320,8 +320,8 @@ def client():
 
 def test_every_kind_produces_a_card(client):
     for kind in sources.SOURCES:
-        if kind in ("recall", "todo", "bite", "lesson", "career", "kquiz", "flashcard", "trivia", "session", "exercise", "recommend", "mylab", "focus"):
-            continue  # need the LLM: test_recall_questions_..., test_todo_card_endpoint
+        if kind in ("recall", "todo", "bite", "lesson", "career", "kquiz", "flashcard", "trivia", "session", "exercise", "recommend", "mylab", "focus", "practice"):
+            continue  # need the LLM (test_recall_questions_..., test_todo_card_endpoint) or a sign-in (test_practice.py)
         r = client.get(f"/api/card/{kind}")
         assert r.status_code == 200, (kind, r.text)
         card = r.json()

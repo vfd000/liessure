@@ -56,11 +56,12 @@ DEFAULT_WEIGHTS = {
     "geoquiz": 1,
     "mylab": 3,
     "focus": 4,
+    "practice": 3,
 }
 
 # Kinds shown at most this many times per feed load. The feed is a break,
 # not a work queue.
-MAX_PER_LOAD = {"job": 1, "skill": 1, "telemetry": 1, "home": 1, "recall": 1, "todo": 1, "career": 1, "kquiz": 1, "trivia": 2, "session": 2, "exercise": 1, "recommend": 1, "flashcard": 2, "geoquiz": 2, "mylab": 2, "focus": 2}
+MAX_PER_LOAD = {"job": 1, "skill": 1, "telemetry": 1, "home": 1, "recall": 1, "todo": 1, "career": 1, "kquiz": 1, "trivia": 2, "session": 2, "exercise": 1, "recommend": 1, "flashcard": 2, "geoquiz": 2, "mylab": 2, "focus": 2, "practice": 2}
 
 # Cards whose text is kept when you open or play them, to quiz you on later.
 RECALL_KINDS = frozenset({"wikipedia", "news", "homelab", "language", "video", "infosec", "bite", "mylab", "focus"})
@@ -110,7 +111,7 @@ def parse_user_prefs(raw: str, path: str = "") -> dict[str, dict]:
 OWNER_ONLY_KINDS = frozenset({"skill", "todo", "telemetry", "session", "exercise", "recommend", "mylab"})
 
 # Kinds whose titles never go to the LLM as evidence of what you like.
-UNCURATED_KINDS = frozenset({"job", "skill", "telemetry", "home", "math", "recall", "todo", "trivia", "session", "exercise", "geoquiz", "mylab", "focus"})
+UNCURATED_KINDS = frozenset({"job", "skill", "telemetry", "home", "math", "recall", "todo", "trivia", "session", "exercise", "geoquiz", "mylab", "focus", "practice"})
 
 KINDS = tuple(DEFAULT_WEIGHTS)
 
@@ -305,6 +306,10 @@ class Settings:
     languages_curious: list[tuple[str, str]] = field(default_factory=lambda: parse_langs(DEFAULT_CURIOUS))
     languages_fluent: list[tuple[str, str]] = field(default_factory=lambda: parse_langs(DEFAULT_FLUENT))
     language_practice_url: str = ""
+    # Practice's own cards in the feed, over its bearer API, as the signed-in reader (practice.py).
+    # Needs refresh tokens and JWT access tokens on Liessure's Zitadel app, and Liessure's client id
+    # in Practice's LANGPRACTICE_TRUSTED_CLIENT_IDS, so it stays off until all three are set.
+    practice_api: bool = False
 
     homelab_stack: list[str] = field(default_factory=lambda: parse_list(DEFAULT_HOMELAB_STACK))
     # A read-only checkout of the bb repo's docs and skills (deploy/bbdocs/), for "Your lab" cards.
@@ -444,6 +449,7 @@ class Settings:
             languages_curious=parse_langs(_env("LANGUAGES_CURIOUS", DEFAULT_CURIOUS)),
             languages_fluent=parse_langs(_env("LANGUAGES_FLUENT", DEFAULT_FLUENT)),
             language_practice_url=_strip(_env("LANGUAGE_PRACTICE_URL")),
+            practice_api=_env("LANGUAGE_PRACTICE_API", "0") not in ("0", "false", "no", ""),
             homelab_stack=parse_list(_env("HOMELAB_STACK", DEFAULT_HOMELAB_STACK)),
             bb_docs_dir=_env("BB_DOCS_DIR", "/data/bbdocs"),
             bb_docs_url=_env("BB_DOCS_URL", "https://github.com/vfd000/bb/blob/main"),

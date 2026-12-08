@@ -1,5 +1,10 @@
 # italki lesson notes and Mandarin pronunciation practice
 
+> **Since December 2026 lesson cards live in Practice.** Liessure no longer makes its own cards from
+> notes: it sends them to Practice as a draft lesson, and shows Practice's cards in the feed (`app/practice.py`).
+> `app/italki.py` keeps the pinyin helpers the tone check uses, and its notes parser, which could move
+> into Practice as a deterministic first pass. The rest of this page is the original research.
+
 Status: notes import (paste or PDF) and the tone check built (this branch). The tone check uses
 iFlytek, his pick ("all I'm doing is practicing Chinese"), and waits on an iFlytek account and keys.
 
