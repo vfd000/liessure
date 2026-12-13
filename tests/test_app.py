@@ -156,6 +156,19 @@ def fake_backend(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=PHRACK_HTML)
     if host == "jobs.test" and path.startswith("/api/"):
         assert request.headers["authorization"] == "Bearer jt"
+        behalf = request.headers.get("x-on-behalf-of")
+        if behalf is not None and behalf != JOBS_ENROLLED:
+            return httpx.Response(403, json={"detail": "that person has no job search here"})
+        if behalf == JOBS_ENROLLED and path == "/api/jobs":
+            return httpx.Response(200, json=[{"id": 77, "title": "Medical Interpreter", "company": "Valley Clinic",
+                                              "location": "Renton, WA", "score": 81, "status": "new",
+                                              "summary": "Bilingual patient care.", "url": "https://jobs.example/#/job/77"}])
+        if behalf == JOBS_ENROLLED and path == "/api/pipeline":
+            return httpx.Response(200, json={"board": {}})
+        if behalf == JOBS_ENROLLED and path == "/api/jobs/77":
+            return httpx.Response(200, json={"id": 77, "jd_text": "Interpret for patients."})
+        if behalf == JOBS_ENROLLED:
+            return httpx.Response(404, json={"detail": "not found"})  # her tenant has nothing else
         job = lambda n, **kw: {"id": n, "title": f"Security Engineer {n}", "company": f"Co{n}", "location": "Seattle",
                                "workplace": "hybrid", "salary": "$200k", "score": 80 + n, "status": "new",
                                "summary": "Good fit.", "url": f"https://jobs.example/#/job/{n}",
@@ -307,7 +320,7 @@ def client():
 
 def test_every_kind_produces_a_card(client):
     for kind in sources.SOURCES:
-        if kind in ("recall", "todo", "bite", "lesson", "career", "kquiz", "flashcard", "trivia", "session", "exercise", "recommend", "mylab"):
+        if kind in ("recall", "todo", "bite", "lesson", "career", "kquiz", "flashcard", "trivia", "session", "exercise", "recommend", "mylab", "focus"):
             continue  # need the LLM: test_recall_questions_..., test_todo_card_endpoint
         r = client.get(f"/api/card/{kind}")
         assert r.status_code == 200, (kind, r.text)
@@ -1187,6 +1200,9 @@ def sso_backend(who):
     return handler
 
 
+JOBS_ENROLLED = "306000222"  # stands in for Dani: the one reader the fake jobs service knows
+
+
 def sign_in(c, who, sub):
     from urllib.parse import parse_qs, urlparse
     who[0] = sub
@@ -1226,7 +1242,7 @@ def test_sign_in_and_per_user_feeds():
         r = sign_in(c, who, AXL)
         assert r.status_code == 303 and "liessure_session" in r.headers["set-cookie"]
         assert "httponly" in r.headers["set-cookie"].lower() and "secure" in r.headers["set-cookie"].lower()
-        assert c.get("/api/me").json() == {"user": "owner", "name": "Axl", "owner": True, "sso": True, "lang": "en", "todo": False}
+        assert c.get("/api/me").json() == {"user": "owner", "name": "Axl", "owner": True, "sso": True, "lang": "en", "todo": False, "tone_check": False}
         assert c.get("/api/sources").json()["sources"]["job"]["configured"]
         c.post("/api/math", json={"ref": "m", "topic": "algebra", "correct": True})
 
@@ -1234,10 +1250,9 @@ def test_sign_in_and_per_user_feeds():
         sign_in(d, who, DANI)
         assert d.get("/api/me").json()["user"] == DANI
         srcs = d.get("/api/sources").json()["sources"]
-        assert not srcs["job"]["configured"] and not srcs["telemetry"]["configured"] and srcs["math"]["configured"]
-        assert d.get("/api/card/job").status_code == 503
+        assert not srcs["telemetry"]["configured"] and srcs["math"]["configured"]
         kinds = {x["kind"] for x in d.get("/api/feed?n=12").json()["cards"]}
-        assert not kinds & {"job", "skill", "todo", "telemetry"}
+        assert not kinds & {"skill", "todo", "telemetry"}
         assert d.get("/api/math/stats").json()["all"]["tried"] == 0  # her own progress, not axl's
         d.post("/api/event", json={"kind": "wikipedia", "ref": "Seoul", "action": "open", "title": "Seoul",
                                    "text": "Capital.", "url": "https://en.wikipedia.org/wiki/Seoul"})
@@ -1513,9 +1528,12 @@ def test_a_spanish_reader_gets_spanish_help_and_no_wikipedia_walls(monkeypatch):
         assert q.startswith("Reply only in Spanish")
         r = d.post("/api/math/help", json={"question": "q", "answer": "1", "theirs": "2"})
         assert r.status_code == 200 and seen["system"].endswith("Write the whole explanation in Spanish.")
-        labels = {d.get("/api/card/language").json().get("label") for _ in range(30)}
-        assert not any("Wikipedia" in (l or "") for l in labels)  # no whole articles in a language she's starting
-        assert not any("practice" in (l or "") for l in labels)  # and not the owner's drill
+        cards = [d.get("/api/card/language").json() for _ in range(40)]
+        assert not any("Wikipedia" in (c.get("label") or "") for c in cards)  # no whole articles in a language she's starting
+        # The practice app is per-person now: her drill card opens it on one of HER languages.
+        drills = {c["url"] for c in cards if (c.get("label") or "").endswith(" practice")}
+        assert drills and drills <= {"https://practice.example/web/?language=en",
+                                     "https://practice.example/web/?language=ko"}
     with TestClient(app, base_url="https://testserver") as a:
         sign_in(a, who, AXL)
         q = parse_qs(urlparse(a.get("/api/card/math").json()["actions"][0]["url"]).query)["q"][0]
@@ -2430,3 +2448,170 @@ def test_the_home_lab_chip_includes_your_lab(monkeypatch, tmp_path):
         kinds = [c["kind"] for _ in range(6) for c in a.get("/api/feed?n=6&kinds=homelab").json()["cards"]]
         assert "mylab" in kinds and set(kinds) <= {"homelab", "mylab"}
         assert len(calls) <= 2 * 3  # topped up a few sections at a time, not once per card
+
+
+CF_ROOT = """# Cloudflare Developer Documentation
+
+## Application security
+
+- [Cloudflare One](https://developers.cloudflare.com/cloudflare-one/llms.txt): Zero Trust
+- [Tunnel](https://developers.cloudflare.com/tunnel/llms.txt): Connect origins
+"""
+CF_ONE = """# Cloudflare One
+
+- [Clientless SSH](https://developers.cloudflare.com/cloudflare-one/setup/secure-private-apps/clientless-ssh/index.md): In-browser SSH through Access.
+"""
+CF_TUNNEL = """# Tunnel
+
+- [Tunnel](https://developers.cloudflare.com/tunnel/index.md): Connect origins.
+"""
+CF_PAGE = "---\ntitle: Clientless SSH\n---\n\n# Clientless SSH\n\n" + ("Access renders an SSH terminal in the browser. " * 20)
+CF_BLOG = """<?xml version="1.0"?><rss version="2.0"><channel><title>Cloudflare Blog</title>
+<item><title>Mesh is here</title><link>https://blog.cloudflare.com/mesh/</link><description>Device to device.</description>
+<pubDate>Fri, 27 Nov 2026 10:00:00 GMT</pubDate></item></channel></rss>"""
+
+
+def _focus_backend(base):
+    def handler(request):
+        u = str(request.url)
+        if u == "https://developers.cloudflare.com/llms.txt":
+            return httpx.Response(200, text=CF_ROOT)
+        if u.endswith("/cloudflare-one/llms.txt"):
+            return httpx.Response(200, text=CF_ONE)
+        if u.endswith("/tunnel/llms.txt"):
+            return httpx.Response(200, text=CF_TUNNEL)
+        if u.endswith("/index.md"):
+            return httpx.Response(200, text=CF_PAGE, headers={"content-type": "text/markdown"})
+        if u == "https://blog.cloudflare.com/rss/":
+            return httpx.Response(200, text=CF_BLOG)
+        if u == "https://blog.cloudflare.com/mesh/":
+            return httpx.Response(200, text="<html><nav>menu</nav><article>" + "Mesh connects devices. " * 30 + "</article></html>")
+        if u.startswith("https://developers.cloudflare.com/changelog"):
+            return httpx.Response(200, text=CF_BLOG.replace("Mesh is here", "Changelog: Mesh").replace("/mesh/", "/mesh/"))
+        return base(request)
+    return handler
+
+
+def test_research_focus_add_study_and_remove(monkeypatch):
+    from app import focus as fo
+    fo._index_cache.data.clear(); fo._feed_cache.data.clear()
+    prompts = []
+
+    async def ask(client, s, prompt, system=""):
+        prompts.append(prompt)
+        n = len(prompts)
+        return json.dumps({"cards": [{"title": f"Clientless SSH in the browser {n}", "body": "Turn it on in Access."},
+                                     {"title": f"Short-lived certs {n}", "body": "No keys to hand out."}]})
+    monkeypatch.setattr(curator, "ask_llm", ask)
+    who = [AXL]
+    app = create_app(sso_settings(llm_url="http://llm.test", llm_key="k"),
+                     transport=httpx.MockTransport(_focus_backend(sso_backend(who))), store=Store(":memory:"),
+                     run_curator=False)
+    with TestClient(app, base_url="https://testserver") as a:
+        sign_in(a, who, AXL)
+        assert a.get("/api/card/focus").status_code != 200  # nothing to study yet: not one of their kinds
+        r = a.post("/api/me/focus", json={"topic": "Cloudflare", "why": "all its capabilities, mostly for work"})
+        assert r.status_code == 200
+        fid = r.json()["id"]
+        got = a.get("/api/me/focus").json()["focus"]
+        assert got[0]["topic"] == "Cloudflare" and "https://developers.cloudflare.com/llms.txt" in got[0]["uses"]  # the preset
+        cards = [a.get("/api/card/focus").json() for _ in range(4)]
+        assert all(c["kind"] == "focus" and c["label"].startswith("Focus · Cloudflare") for c in cards)
+        assert any(c["url"] in ("https://developers.cloudflare.com/cloudflare-one/setup/secure-private-apps/clientless-ssh/",
+                                "https://developers.cloudflare.com/tunnel/", "https://blog.cloudflare.com/mesh/") for c in cards)
+        assert all("index.md" not in c["url"] for c in cards)
+        assert "Why: all its capabilities, mostly for work" in prompts[0] and "<page-text>" in prompts[0]
+        assert "menu" not in "".join(prompts)  # page chrome is dropped before the model sees it
+        kinds = {c["kind"] for _ in range(4) for c in a.get("/api/feed?n=6&kinds=focus").json()["cards"]}
+        assert kinds == {"focus"}
+        assert a.post("/api/me/focus", json={"topic": "x"}).status_code == 422
+        assert a.post("/api/me/focus", json={"topic": "Rust", "sources": ["not a url with spaces"]}).status_code in (200, 422)
+        assert a.delete(f"/api/me/focus/{fid}").status_code == 200
+        # Cards of a focus that's gone don't come back.
+        for _ in range(5):
+            r = a.get("/api/card/focus")
+            assert r.status_code != 200 or "Cloudflare" not in r.json()["label"]
+        assert a.delete("/api/me/focus/999").status_code == 404
+    with TestClient(app, base_url="https://testserver") as d:  # one reader's focus isn't another's
+        app.state.sso.allowed.add(DANI)
+        sign_in(d, who, DANI)
+        assert d.get("/api/me/focus").json()["focus"] == []
+
+
+def test_focus_sources_and_text():
+    from app import focus as fo
+    assert fo.kind_of("https://developers.cloudflare.com/llms.txt") == "index"
+    assert fo.kind_of("https://blog.cloudflare.com/rss/") == "feed"
+    assert fo.kind_of("https://developers.cloudflare.com/changelog/rss/index.xml") == "feed"
+    assert fo.kind_of("https://example.com/guide") == "page"
+    assert fo.human_url("https://d.example/a/b/index.md") == "https://d.example/a/b/"
+    assert fo.sources_for({"topic": "Learn Cloudflare at work", "sources": []}) == fo.PRESETS["cloudflare"]
+    assert fo.sources_for({"topic": "Rust", "sources": []}) == []
+    assert fo.parse_index(CF_ROOT)[0] == {"title": "Cloudflare One", "url": "https://developers.cloudflare.com/cloudflare-one/llms.txt",
+                                          "about": "Zero Trust"}
+    assert fo.to_text(CF_PAGE, "text/markdown").startswith("# Clientless SSH")
+    assert fo.to_text("<html><script>x()</script><main><p>Hello &amp; bye</p></main></html>", "text/html") == "Hello & bye"
+
+
+def test_focus_skips_pages_that_dont_teach_a_capability():
+    from app import focus as fo
+    fo._index_cache.data.clear()
+    idx = """# P
+- [Platform](https://d.example/basin/platform/index.md): pricing and limits
+- [Pricing](https://d.example/basin/pricing/index.md): what it costs
+- [API reference](https://d.example/basin/api/index.md): endpoints
+- [Route requests to R2](https://d.example/basin/how-to/route/index.md): use Cloud Connector
+"""
+    def h(request):
+        return httpx.Response(200, text=idx)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(h)) as c:
+            return await fo.index_pages(c, "https://d.example/basin/llms.txt", random.Random(1))
+    assert [p["title"] for p in asyncio.run(run())] == ["Route requests to R2"]
+    root = "- [Basin](https://d.example/basin/llms.txt): data\n"
+    idx2 = idx
+
+    def h2(request):
+        return httpx.Response(200, text=root if request.url.path == "/llms.txt" else idx2)
+
+    async def run2():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(h2)) as c:
+            return await fo.index_pages(c, "https://d.example/llms.txt", random.Random(1))
+    fo._index_cache.data.clear()
+    assert [(p["title"], p["product"]) for p in asyncio.run(run2())] == [("Route requests to R2", "Basin")]
+
+
+def test_practice_link_opens_the_app_on_a_language():
+    from app.sources import practice_link
+    assert practice_link("https://practice.liess.tv", "zh") == "https://practice.liess.tv/web/?language=zh"
+    assert practice_link("https://practice.liess.tv/", "ko") == "https://practice.liess.tv/web/?language=ko"
+    assert practice_link("https://p.example/web/?x=1", "te") == "https://p.example/web/?x=1&language=te"
+    assert practice_link("https://p.example", None) == "https://p.example"
+
+
+def test_each_reader_gets_job_cards_from_their_own_job_search():
+    who = [AXL]
+    s = full_settings(zitadel_issuer="https://sso.test", zitadel_client_id="cid", zitadel_client_secret="sec",
+                      zitadel_user_subs=[AXL, DANI, JOBS_ENROLLED], public_url="https://liessure.example")
+    app = create_app(s,
+                     transport=httpx.MockTransport(sso_backend(who)), store=Store(":memory:"), run_curator=False)
+    with TestClient(app, base_url="https://testserver") as c:
+        sign_in(c, who, JOBS_ENROLLED)
+        card = None
+        for _ in range(3):  # weekends hide new matches; a weekday answers
+            r = c.get("/api/card/job")
+            if r.status_code == 200:
+                card = r.json()
+                break
+        if card is not None:
+            assert card["title"] == "Medical Interpreter" and card["ref"] == "77"
+        assert c.get("/api/job/77/description").json()["text"] == "Interpret for patients."
+        assert c.get("/api/job/1/description").status_code in (404, 502)  # not hers to read
+    with TestClient(app, base_url="https://testserver") as d:
+        sign_in(d, who, DANI)  # no job search in the fake service: no cards, and no error
+        assert d.get("/api/card/job").status_code == 503
+        assert d.get("/api/job/77/description").status_code == 404
+    with TestClient(app, base_url="https://testserver") as a:
+        sign_in(a, who, AXL)  # the owner reads his own, with no header
+        assert a.get("/api/job/1/description").json()["text"].startswith("About the role 1.")

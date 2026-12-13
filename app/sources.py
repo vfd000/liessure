@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree
 from typing import Any, Awaitable, Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -906,6 +906,17 @@ RESOURCES: dict[str, list[tuple[str, str, str]]] = {
 }
 
 
+def practice_link(base: str, code: str | None) -> str:
+    """Open the practice app on this language (its ?language= survives the SSO round trip).
+    A bare host gets the app's /web/ path; a URL that already names a page keeps it."""
+    if not code:
+        return base
+    parts = urlsplit(base)
+    path = parts.path if parts.path not in ("", "/") else "/web/"
+    query = "&".join(q for q in (parts.query, urlencode({"language": code})) if q)
+    return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
 def learning_language(s: Settings, rng: random.Random) -> tuple[str, str]:
     """The current language (first) twice as often as each later one."""
     langs = s.languages_learning
@@ -927,8 +938,8 @@ async def language(client: httpx.AsyncClient, s: Settings, rng: random.Random) -
                 title=f"Five minutes of {lang} drills",
                 subtitle="Your spaced-repetition queue",
                 blurb="Clear whatever is due. It's shorter than a front page.",
-                url=s.language_practice_url,
-                ref=f"drill:{code or lang}",  # one per language: they share the practice URL
+                url=practice_link(s.language_practice_url, code),
+                ref=f"drill:{code or lang}",
             )
         options += [drill, drill]  # the drill is the best use of the minute; weight it
 
@@ -1182,11 +1193,22 @@ _gaps_cache = _TTLCache(6 * 3600)
 
 
 def _jobs_headers(s: Settings) -> dict[str, str]:
-    return {"Authorization": f"Bearer {s.jobs_token}"}
+    h = {"Authorization": f"Bearer {s.jobs_token}"}
+    if s.jobs_on_behalf:
+        h["X-On-Behalf-Of"] = s.jobs_on_behalf
+    return h
 
 
 async def _jobs_get(client: httpx.AsyncClient, s: Settings, path: str, **params: Any) -> Any:
+    """GET from the jobs service, in the reader's own job search. Someone with
+    none gets a 403 there; that's remembered for the cache's life so their
+    feed doesn't ask on every load."""
+    if s.jobs_on_behalf and _jobs_cache.get(("none", s.jobs_on_behalf)):
+        raise Unavailable("no job search for this reader")
     r = await client.get(f"{s.jobs.url}/api{path}", params=params, headers=_jobs_headers(s))
+    if r.status_code == 403 and s.jobs_on_behalf:
+        _jobs_cache.put(("none", s.jobs_on_behalf), True)
+        raise Unavailable("no job search for this reader")
     r.raise_for_status()
     return r.json()
 
@@ -1196,19 +1218,19 @@ def _jobs_link(s: Settings, path: str) -> str:
 
 
 async def _top_jobs(client: httpx.AsyncClient, s: Settings) -> list[dict[str, Any]]:
-    hit = _jobs_cache.get("top")
+    hit = _jobs_cache.get(("top", s.jobs_on_behalf))
     if hit is None:
         hit = await _jobs_get(client, s, "/jobs", status="active", min_score=s.jobs_min_score, limit=30)
-        _jobs_cache.put("top", hit)
+        _jobs_cache.put(("top", s.jobs_on_behalf), hit)
     return hit
 
 
 async def _due_steps(client: httpx.AsyncClient, s: Settings, today: date) -> list[dict[str, Any]]:
     """Applications whose next step is due within two days (or overdue)."""
-    hit = _jobs_cache.get("pipeline")
+    hit = _jobs_cache.get(("pipeline", s.jobs_on_behalf))
     if hit is None:
         hit = await _jobs_get(client, s, "/pipeline")
-        _jobs_cache.put("pipeline", hit)
+        _jobs_cache.put(("pipeline", s.jobs_on_behalf), hit)
     due = []
     for col in ("shortlisted", "applied", "interviewing", "offer"):
         for j in (hit.get("board") or {}).get(col) or []:
@@ -1915,6 +1937,7 @@ SOURCES: dict[str, Callable[[httpx.AsyncClient, Settings, random.Random], Awaita
     "recommend": bite,  # served by main.py (skips what this person has already seen)  # served by main.py (the Done log and Not now are per person)
     "flashcard": bite,  # served by main.py from the person's decks
     "mylab": bite,  # served by main.py from its pool (mylab.py)
+    "focus": bite,  # served by main.py from the reader's own pool (focus.py)
 }
 
 
@@ -1946,6 +1969,7 @@ def configured(s: Settings) -> dict[str, bool]:
         "trivia": True,
         "geoquiz": True,  # countries from Wikidata, fetched in the background (geoquiz.py)
         "mylab": bool(s.llm_url and s.llm_key and _mylab_available(s)),  # owner only (mylab.py)
+        "focus": bool(s.llm_url and s.llm_key),  # for readers with a research focus (main.kinds_for)
         "exercise": True,
         "recommend": bool(s.jellyseerr_url and s.jellyseerr_api_key and s.jellyfin.url and s.jellyfin_token),  # owner only; the Exercises list and the activity tracker are optional  # Jeopardy! clues, downloaded to the data volume on first use (jeopardy.py)
         "flashcard": True,  # only for people with flashcards due (main.kinds_for)

@@ -4,7 +4,7 @@
 const LABELS = {
   wikipedia: "Wikipedia", news: "News", game: "Games", video: "Videos", movie: "Movies",
   show: "Series", song: "Music", photo: "Photos", language: "Telugu", homelab: "Home lab",
-  job: "Jobs", skill: "Skills", telemetry: "Lab health", home: "Home", math: "Math", recall: "Recall", todo: "To do", infosec: "Infosec", bite: "Bite-size", lesson: "Lessons", career: "Careers", kquiz: "K-drama", geoquiz: "Geography", mylab: "Your lab", trivia: "Jeopardy!", exercise: "Exercise", recommend: "Recommendations", session: "Claude sessions",
+  job: "Jobs", skill: "Skills", telemetry: "Lab health", home: "Home", math: "Math", recall: "Recall", todo: "To do", infosec: "Infosec", bite: "Bite-size", lesson: "Lessons", career: "Careers", kquiz: "K-drama", geoquiz: "Geography", mylab: "Your lab", focus: "Focus", trivia: "Jeopardy!", exercise: "Exercise", recommend: "Recommendations", session: "Claude sessions",
 };
 const android = window.LiessureAndroid || null; // injected by the Android app
 // The page's own words in the reader's language (/api/me's lang); cards carry their own.
@@ -27,6 +27,10 @@ const UI = {
     "No decks yet: make one or import one.": "Aún no hay mazos: crea o importa uno.", "Delete deck": "Borrar mazo",
     "cards": "tarjetas", "due": "pendientes", "Added.": "Añadida.", "Importing…": "Importando…",
     "Imported": "Importadas", "Couldn't import that": "No se pudo importar",
+    "Teacher's notes (italki)": "Notas de la profesora (italki)", "Paste the notes from the lesson chat": "Pega las notas del chat de la clase",
+    "Lesson (optional)": "Clase (opcional)", "Make cards": "Hacer tarjetas", "Hear it": "Escuchar", "Say it": "Decirlo", "Checking…": "Revisando…",
+    "Listening…": "Escuchando…", "No microphone": "Sin micrófono", "Missed syllable": "Faltó la sílaba",
+    "Couldn't check that": "No se pudo revisar", "Cards from PDF": "Tarjetas desde PDF", "already in the deck": "ya en el mazo",
     "Couldn't tick it off the To Do list": "No se pudo marcar en la lista",
     "Listen": "Escuchar", "Stop": "Parar", "Skip": "Saltar", "Loading…": "Cargando…", "Starting…": "Empezando…",
     "Nothing more to read right now.": "No hay más para leer ahora.",
@@ -69,6 +73,15 @@ const UI = {
     "Taken": "Tomada", "Where": "Dónde", "Coordinates": "Coordenadas", "Camera": "Cámara", "Lens": "Objetivo",
     "Exposure": "Exposición", "Size": "Tamaño", "Map": "Mapa", "What's nearby": "Qué hay cerca",
     "Description": "Descripción", "Details": "Detalles", "Geography": "Geografía", "Jeopardy!": "Jeopardy!",
+    "Focus": "Enfoque", "What you're studying": "Lo que estás estudiando", "Start studying it": "Empezar a estudiarlo",
+    "Cards that make you better at it, from its own docs, blog and changelog.":
+      "Tarjetas para mejorar en ello, de su propia documentación, blog y novedades.",
+    "Stop studying this": "Dejar de estudiarlo", "Saving…": "Guardando…", "Couldn't add it": "No se pudo añadir",
+    "Added. Its first cards are being written; they'll turn up in the feed and under the Focus chip.":
+      "Añadido. Se están escribiendo sus primeras tarjetas; aparecerán en el feed y en el chip Enfoque.",
+    "new": "novedad", "Topic, e.g. Cloudflare": "Tema, p. ej. cerámica",
+    "Why: e.g. use all of its capabilities, at work and in the home lab": "Por qué: p. ej. para empezar a hacer piezas en casa",
+    "Sources, one per line (optional): a docs site, its llms.txt, a blog feed": "Fuentes, una por línea (opcional): un sitio, su llms.txt, el feed de un blog",
   },
 };
 const t = (s) => (UI[UI_LANG] && UI[UI_LANG][s]) || s;
@@ -521,7 +534,84 @@ function renderFlash(c, cardEl) {
   row.append(again, good);
   showBtn.onclick = () => { back.hidden = false; row.hidden = false; showBtn.remove(); report(c, "play"); };
   box.append(showBtn, back, row, result);
+  if (/[\u3400-\u9fff]/.test(c.title)) box.append(toneRow(c.title, (c.flash.back || "").split("\n")[0]));
   return box;
+}
+
+// Chinese cards: hear it (the device's own Chinese voice) and, with the tone check set up, say it and
+// hear which syllable's tone was off.
+let TONE_CHECK = false;
+
+function hearIt(hanzi) {
+  const u = new SpeechSynthesisUtterance(hanzi.replace(/[A-Za-z]+/g, ""));
+  u.lang = "zh-CN";
+  u.rate = 0.8;
+  const v = speechSynthesis.getVoices().find((x) => /^zh[-_]CN/i.test(x.lang));
+  if (v) u.voice = v;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
+function toneRow(hanzi, pinyin) {
+  const row = el("div", "quiz-row");
+  const out = el("p", "quiz-result");
+  const hear = el("button", "", "🔊 " + t("Hear it"));
+  hear.onclick = () => hearIt(hanzi);
+  row.append(hear);
+  if (TONE_CHECK && navigator.mediaDevices) {
+    const say = el("button", "", "🎙 " + t("Say it"));
+    let rec = null;
+    say.onclick = async () => {
+      if (rec) { say.disabled = true; out.textContent = t("Checking…"); return rec.stop(); }
+      try { rec = await recordPcm(); } catch { out.textContent = t("No microphone"); return; }
+      say.textContent = "⏹ " + t("Done");
+      out.textContent = t("Listening…");
+      const pcm = await rec.done;
+      rec = null;
+      try {
+        const r = await fetch("/api/tones/check?" + new URLSearchParams({ hanzi, pinyin }),
+          { method: "POST", body: pcm });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || "");
+        const extra = j.missed.length ? ` ${t("Missed syllable")} ${j.missed.join(", ")}.` : "";
+        out.textContent = j.summary + extra;
+        if (j.misses.length) setTimeout(() => hearIt(hanzi), 400);
+      } catch (e) { out.textContent = e.message || t("Couldn't check that"); }
+      say.disabled = false;
+      say.textContent = "🎙 " + t("Say it");
+    };
+    row.append(say);
+  }
+  const box = el("div", "");
+  box.append(row, out);
+  return box;
+}
+
+// 16 kHz, 16-bit mono PCM from the microphone, until stop() (or 15 seconds).
+async function recordPcm() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const parts = [];
+  node.onaudioprocess = (e) => parts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  src.connect(node);
+  node.connect(ctx.destination);
+  let finish;
+  const done = new Promise((res) => { finish = res; });
+  const stop = () => {
+    clearTimeout(timer);
+    node.disconnect(); src.disconnect();
+    stream.getTracks().forEach((tr) => tr.stop());
+    ctx.close();
+    const n = parts.reduce((a, p) => a + p.length, 0);
+    const pcm = new Int16Array(n);
+    let i = 0;
+    for (const p of parts) for (const x of p) pcm[i++] = Math.max(-1, Math.min(1, x)) * 0x7fff;
+    finish(pcm.buffer);
+  };
+  const timer = setTimeout(stop, 15000);
+  return { stop, done };
 }
 
 async function nextStudyCard() {
@@ -559,6 +649,9 @@ const deckDialog = (() => {
     <h3 class="sub add-h"></h3><div class="quiz-row"><select class="add-deck"></select></div>
     <div class="quiz-row"><input class="front" maxlength="2000"><input class="back" maxlength="4000"><button type="button" class="add-card"></button></div>
     <h3 class="sub imp-h"></h3><div class="quiz-row"><input type="file" class="file" accept=".csv,.tsv,.txt,.apkg,.colpkg"><button type="button" class="imp"></button></div>
+    <h3 class="sub itk-h"></h3><textarea class="itk-notes" rows="5" maxlength="50000"></textarea>
+    <div class="quiz-row"><input class="itk-lesson" maxlength="120"><button type="button" class="itk"></button></div>
+    <div class="quiz-row"><input type="file" class="itk-pdf" accept=".pdf,application/pdf"><button type="button" class="itk-up"></button></div>
     <p class="why status"></p></form>`;
   document.body.append(d);
   return d;
@@ -579,6 +672,11 @@ async function openDecks() {
   $(".add-card").textContent = t("Add");
   $(".imp-h").textContent = t("Import (CSV, Quizlet export, Anki .apkg)");
   $(".imp").textContent = t("Import");
+  $(".itk-h").textContent = t("Teacher's notes (italki)");
+  $(".itk-notes").placeholder = t("Paste the notes from the lesson chat");
+  $(".itk-lesson").placeholder = t("Lesson (optional)");
+  $(".itk").textContent = t("Make cards");
+  $(".itk-up").textContent = t("Cards from PDF");
   const status = $(".status");
   const refresh = async () => {
     const decks = (await (await fetch("/api/decks")).json()).decks;
@@ -633,6 +731,29 @@ async function openDecks() {
     const j = await r.json().catch(() => ({}));
     status.textContent = r.ok ? `${t("Imported")} ${j.cards} ${t("cards")}` : (j.detail || t("Couldn't import that"));
     refresh();
+  };
+  const itkDone = async (r) => {
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      status.textContent = `${t("Imported")} ${j.vocab.length + j.concepts.length} ${t("cards")}` +
+        (j.skipped ? ` (${j.skipped} ${t("already in the deck")})` : "") + (j.note ? `. ${j.note}` : "");
+      $(".itk-notes").value = $(".itk-lesson").value = "";
+    } else status.textContent = j.detail || t("Couldn't import that");
+    refresh();
+  };
+  $(".itk").onclick = async () => {
+    const text = $(".itk-notes").value.trim();
+    if (!text) return;
+    status.textContent = t("Importing…");
+    await itkDone(await fetch("/api/italki/notes", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text, lesson: $(".itk-lesson").value.trim() }) }));
+  };
+  $(".itk-up").onclick = async () => {
+    const f = $(".itk-pdf").files[0];
+    if (!f) return;
+    status.textContent = t("Importing…");
+    await itkDone(await fetch("/api/italki/notes/pdf?" + new URLSearchParams({ lesson: $(".itk-lesson").value.trim() }),
+      { method: "POST", body: f }));
   };
   status.textContent = "";
   await refresh().catch(() => {});
@@ -1429,13 +1550,74 @@ document.getElementById("idea-form").onsubmit = async (e) => {
     ideaStatus.textContent = "Couldn't save it (offline?). Your text is still here.";
   }
 };
+// Research focus: topics this reader is studying; their cards come from the topic's own docs and posts.
+const focusDialog = document.getElementById("focus-dialog");
+const focusStatus = document.getElementById("focus-status");
+async function refreshChips() {
+  try {
+    const { sources } = await (await fetch("/api/sources")).json();
+    configured = Object.keys(sources).filter((k) => sources[k].configured && sources[k].weight > 0);
+    renderChips();
+  } catch {}
+}
+function showFocus(list) {
+  const ul = document.getElementById("focus-list");
+  ul.replaceChildren(...list.map((f) => {
+    const li = el("li", "", f.topic + (f.why ? ` — ${f.why}` : ""));
+    const src = (f.uses || []).map((u) => new URL(u).host).filter((h, i, a) => a.indexOf(h) === i);
+    if (src.length) li.append(el("div", "subtitle", src.join(" · ")));
+    const x = el("button", "chip", "✕");
+    x.title = x.ariaLabel = t("Stop studying this");
+    x.onclick = async (e) => {
+      e.preventDefault();
+      const r = await fetch(`/api/me/focus/${f.id}`, { method: "DELETE" });
+      if (r.ok) { showFocus((await r.json()).focus); refreshChips(); }
+    };
+    li.append(x);
+    return li;
+  }));
+}
+document.getElementById("focus-open").onclick = async () => {
+  focusStatus.hidden = true;
+  for (const [id, s] of [["focus-h", "What you're studying"], ["focus-add", "Start studying it"], ["focus-close", "Close"],
+    ["focus-intro", "Cards that make you better at it, from its own docs, blog and changelog."]]) document.getElementById(id).textContent = t(s);
+  for (const id of ["focus-topic", "focus-why", "focus-sources"]) {
+    const box = document.getElementById(id);
+    box.placeholder = t(box.dataset.ph || (box.dataset.ph = box.placeholder));
+  }
+  try { showFocus((await (await fetch("/api/me/focus")).json()).focus); } catch { showFocus([]); }
+  focusDialog.showModal();
+};
+document.getElementById("focus-close").onclick = () => focusDialog.close();
+document.getElementById("focus-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const topic = document.getElementById("focus-topic").value.trim();
+  if (!topic) return;
+  const why = document.getElementById("focus-why").value.trim();
+  const sources = document.getElementById("focus-sources").value.split(/\s+/).filter(Boolean);
+  focusStatus.hidden = false;
+  focusStatus.textContent = t("Saving…");
+  try {
+    const r = await fetch("/api/me/focus", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ topic, why, sources }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.status);
+    for (const id of ["focus-topic", "focus-why", "focus-sources"]) document.getElementById(id).value = "";
+    focusStatus.textContent = t("Added. Its first cards are being written; they'll turn up in the feed and under the Focus chip.");
+    const all = await (await fetch("/api/me/focus")).json();
+    showFocus(all.focus);
+    refreshChips();
+  } catch (err) {
+    focusStatus.textContent = t("Couldn't add it") + ": " + err.message;
+  }
+};
 addEventListener("online", () => { if (offline) reset(); });
 new IntersectionObserver((entries) => {
   if (entries.some((e) => e.isIntersecting)) load();
 }, { rootMargin: "600px" }).observe(sentinel);
 
 let CAN_TODO = false; // the owner, with the lists service: cards can go onto the To Do list
-const whoami = fetch("/api/me").then((r) => r.json()).then((me) => { UI_LANG = me.lang || "en"; CAN_TODO = !!me.todo; return me; })
+const whoami = fetch("/api/me").then((r) => r.json()).then((me) => { UI_LANG = me.lang || "en"; CAN_TODO = !!me.todo; TONE_CHECK = !!me.tone_check; return me; })
   .catch(() => ({}));
 whoami.then(() => fetch("/api/sources")).then((r) => r.json()).then(({ language, sources }) => {
   configured = Object.keys(sources).filter((k) => sources[k].configured && sources[k].weight > 0);

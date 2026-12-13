@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
@@ -22,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import dataclasses
 
-from . import auth, avoid, curator, geoquiz, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources
+from . import auth, avoid, curator, focus, geoquiz, ise, italki, mylab, exercise, flashcards, lessons, lyrics, profile, reader, recommend, sources, tones
 from .config import LESSON_LABELS
 from .config import KINDS, MAX_PER_LOAD, OWNER_ONLY_KINDS, RECALL_KINDS, Settings
 from .store import Store
@@ -44,6 +45,9 @@ TRANSLATE_WAIT = 6.0
 # Your lab: keep at least this many cards ready, adding this many sections (2-3 cards each) at a time;
 # with none ready, a card waits this long for the first section.
 LAB_POOL_LOW, LAB_TOP_UP, LAB_FIRST_WAIT = 6, 3, 25.0
+# Research focus: keep this many cards ready per reader, adding this many pages (2-3 cards each) at a time;
+# with none ready, a card waits this long for the first page.
+FOCUS_POOL_LOW, FOCUS_TOP_UP, FOCUS_FIRST_WAIT = 6, 3, 25.0
 
 
 def _get(card: dict, path: str):
@@ -143,6 +147,13 @@ class FromCard(BaseModel):
     card: dict = Field(...)
 
 
+class LessonNotesIn(BaseModel):
+    text: str = Field(min_length=1, max_length=50_000)
+    lesson: str = Field("", max_length=120)   # "Sylvia, 30 Nov": how the notes are listed
+    concepts: bool = True                     # also ask the LLM for grammar and usage cards
+    dry_run: bool = False                     # read the notes and say what would be made, change nothing
+
+
 class CardToTodo(BaseModel):
     card: dict = Field(...)
     why: str = Field(pattern="^(study|implement)$")
@@ -174,6 +185,12 @@ class Grade(BaseModel):
 
 class AvoidTerm(BaseModel):
     term: str = Field(min_length=1, max_length=60)
+
+
+class Focus(BaseModel):
+    topic: str = Field(min_length=2, max_length=80)
+    why: str = Field("", max_length=400)
+    sources: list[str] = Field(default_factory=list, max_length=10)
 
 
 class Idea(BaseModel):
@@ -324,6 +341,38 @@ def create_app(
         resp.delete_cookie(auth.COOKIE)
         return resp
 
+    @app.get("/api/me/focus")
+    async def focus_list(request: Request):
+        """What this reader is studying, and the sources each one draws on (presets included)."""
+        return {"focus": [{**f, "uses": focus.sources_for(f)} for f in store.focuses(request.state.user)]}
+
+    @app.post("/api/me/focus")
+    async def focus_add(request: Request, f: Focus):
+        """Start studying something: a topic, why, and optional sources (an llms.txt docs index, a feed,
+        a page, or a site, which is tried as <site>/llms.txt)."""
+        urls = []
+        for u in f.sources:
+            u = u.strip()
+            if not u:
+                continue
+            if not u.startswith(("http://", "https://")):
+                u = "https://" + u
+            if not urlparse(u).netloc:
+                raise HTTPException(422, f"not a link: {u}")
+            urls.append(u)
+        user = request.state.user
+        fid = store.add_focus(user, " ".join(f.topic.split()), " ".join(f.why.split()), urls)
+        task = focus_tasks.get(user)
+        if task is None or task.done():  # start on its first cards now
+            focus_tasks[user] = asyncio.create_task(_focus_top_up(request.app.state.client, user, FOCUS_TOP_UP))
+        return {"id": fid, "focus": store.focuses(user)}
+
+    @app.delete("/api/me/focus/{focus_id}")
+    async def focus_remove(request: Request, focus_id: int):
+        if not store.remove_focus(request.state.user, focus_id):
+            raise HTTPException(404, "no such focus")
+        return {"focus": store.focuses(request.state.user)}
+
     @app.get("/api/me/avoid")
     async def avoid_list(request: Request):
         return {"avoid": store.avoid_list(request.state.user), "suggested": avoid.SUGGESTED}
@@ -344,7 +393,11 @@ def create_app(
         user = request.state.user
         return {"user": user, "name": request.state.name, "owner": user == auth.OWNER,
                 "sso": sso is not None, "lang": prefs_for(user).get("lang", "en"),
-                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token)}
+                "todo": user == auth.OWNER and bool(settings.lists.url and settings.lists_token),
+                "tone_check": tone_check_on()}
+
+    def tone_check_on() -> bool:
+        return bool(settings.ise_app_id and settings.ise_api_key and settings.ise_api_secret)
 
     def prefs_for(user: str) -> dict:
         return settings.user_prefs.get(settings.owner_sub if user == auth.OWNER else user, {}) or {}
@@ -364,7 +417,7 @@ def create_app(
         """The settings a person's cards are made with: their reading language, news, interests and lessons."""
         p = prefs_for(user)
         if not p:
-            return settings
+            return settings if user == auth.OWNER else dataclasses.replace(settings, jobs_on_behalf=user)
         changes: dict = {}
         if p.get("wikipedia"):
             changes["wikipedia_lang"] = p["wikipedia"]
@@ -389,8 +442,9 @@ def create_app(
             # Lessons are their way into a new language; a whole Wikipedia article in it is a wall of text.
             changes["language_wiki"] = False
         if user != auth.OWNER:
-            # The owner's own practice links (drill app, Lingopie) aren't theirs.
-            changes["language_practice_url"] = ""
+            changes["jobs_on_behalf"] = user  # their own job search, never the owner's
+            # Lingopie is the owner's own subscription. The practice app is per-person
+            # (each signs in and gets their own lessons and schedule), so it stays.
             changes["lingopie_url"] = ""
         return dataclasses.replace(settings, **changes)
 
@@ -423,6 +477,8 @@ def create_app(
             kinds.discard("kquiz")
         if not store.decks(user):
             kinds.discard("flashcard")
+        if not store.focuses(user):
+            kinds.discard("focus")
         return kinds
 
     async def one(client: httpx.AsyncClient, kind: str, rng: random.Random, user: str = auth.OWNER) -> dict | None:
@@ -520,6 +576,8 @@ def create_app(
             return await todo_card(client, rng)
         if kind == "mylab":
             return await own_lab(client, rng)
+        if kind == "focus":
+            return await own_focus(client, user, rng)
         if kind == "exercise":
             return await exercise_card(client, rng, user)
         if kind == "recommend":
@@ -596,6 +654,47 @@ def create_app(
                 pass
             pick = store.take(mylab.POOL, rng.random())
         return pick["card"] if pick else None
+
+    focus_tasks: dict[str, asyncio.Task] = {}
+
+    async def _focus_top_up(client: httpx.AsyncClient, user: str, pages: int) -> None:
+        rng = random.Random()
+        lang = prefs_for(user).get("lang_name", "")
+        for _ in range(pages):
+            mine = store.focuses(user)
+            if not mine:
+                return
+            try:
+                await focus.generate(client, settings_for(user), store, user, rng.choice(mine), rng,
+                                     curator.ask_llm, write_in="" if lang in ("", "English") else lang)
+            except (httpx.HTTPError, KeyError, ValueError, TypeError) as e:
+                log.warning("focus for %s: %s: %s", user, type(e).__name__, e)
+
+    async def own_focus(client: httpx.AsyncClient, user: str, rng: random.Random) -> dict | None:
+        """Cards on what this reader is studying, from their own pool, topped up in the background a few
+        pages ahead; only an empty pool waits for the model. Cards of a focus they've removed are dropped."""
+        if not settings.curator_enabled:
+            return None
+        pool = f"focus:{user}"
+        active = {f["id"] for f in store.focuses(user)}
+        task = focus_tasks.get(user)
+        if (task is None or task.done()) and store.pool_size(pool) < FOCUS_POOL_LOW:
+            focus_tasks[user] = task = asyncio.create_task(_focus_top_up(client, user, FOCUS_TOP_UP))
+        for attempt in range(6):
+            pick = store.take(pool, rng.random())
+            if pick is None and attempt == 0 and task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), FOCUS_FIRST_WAIT)
+                except asyncio.TimeoutError:
+                    pass
+                pick = store.take(pool, rng.random())
+            if pick is None:
+                return None
+            fid = str(pick["ref"]).split(":")[1] if str(pick["ref"]).count(":") >= 2 else ""
+            if fid.isdigit() and int(fid) in active:
+                return pick["card"]
+            store.drop(pool, pick["ref"])
+        return None
 
     async def own_career(client: httpx.AsyncClient, user: str, rng: random.Random) -> dict | None:
         """Careers this person is exploring, in their language, from their own pool."""
@@ -773,13 +872,15 @@ def create_app(
 
     @app.get("/api/job/{job_id}/description")
     async def job_description(request: Request, job_id: int):
-        """A job card's full description, fetched when it's expanded. The owner's only, like job cards."""
+        """A job card's full description, fetched when it's expanded, from the reader's own job search."""
         if "job" not in kinds_for(request.state.user):
             raise HTTPException(404)
         if not (settings.jobs.url and settings.jobs_token):
             raise HTTPException(409, "jobs service not configured")
         try:
-            text = await sources.job_description(request.app.state.client, settings, job_id)
+            text = await sources.job_description(request.app.state.client, settings_for(request.state.user), job_id)
+        except sources.Unavailable:
+            raise HTTPException(404)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"the jobs service didn't answer: {type(e).__name__}")
         return {"text": text[:60000]}
@@ -1003,6 +1104,115 @@ def create_app(
         deck = store.deck_by_name(name, user) or store.add_deck(name, user, source="feed")
         store.add_flashcards(deck, made, user)
         return {"deck": deck, "made": [{"front": f, "back": b} for f, b in made]}
+
+    # ---------------------------------------------------------- italki lesson notes (italki.py)
+    ITALKI_VOCAB, ITALKI_CONCEPTS = "italki vocabulary", "italki grammar"
+
+    @app.post("/api/italki/notes")
+    async def italki_notes(request: Request, body: LessonNotesIn):
+        """A teacher's notes, pasted: vocabulary cards (hanzi / pinyin + English) and, with the LLM, concept cards.
+
+        Cards already in the decks aren't made again, so pasting the same notes twice is harmless."""
+        return await import_notes(request, body)
+
+    @app.post("/api/tones/check")
+    async def tone_check(request: Request, hanzi: str = Query(..., max_length=200),
+                         pinyin: str = Query("", max_length=400)):
+        """One spoken try at a Chinese card: the raw body is 16 kHz, 16-bit mono PCM. iFlytek says which
+        syllables' tones were wrong; the answer names each one and the tone it should be."""
+        if not tone_check_on():
+            raise HTTPException(503, "the tone check isn't set up (no iFlytek keys)")
+        pcm = await request.body()
+        if len(pcm) < 16000:  # under half a second
+            raise HTTPException(400, "that recording is too short")
+        try:
+            xml = await ise.assess(settings.ise_app_id, settings.ise_api_key, settings.ise_api_secret,
+                                   hanzi, pcm, host=settings.ise_host)
+            sylls, scores = ise.syllables(xml)
+        except ise.ISEError as e:
+            raise HTTPException(502, str(e))
+        except Exception as e:  # network, bad XML
+            log.warning("tone check failed: %s", e)
+            raise HTTPException(502, "the tone check didn't answer")
+        # The card's own pinyin when it lines up; otherwise the one iFlytek read the hanzi with.
+        py = italki.normalize_pinyin(pinyin)
+        if len(italki.tones(py)) != len(sylls):
+            py = " ".join(italki.normalize_pinyin(x.symbol) for x in sylls)
+        misses = tones.feedback(hanzi, py, ise.heard_tones(sylls))
+        missed = [i + 1 for i, x in enumerate(sylls) if x.status == "missed"]
+        return {"summary": tones.summary(misses), "misses": [m.__dict__ | {"say": m.say()} for m in misses],
+                "missed": missed, "finals_off": [i + 1 for i, x in enumerate(sylls) if x.final_wrong],
+                "scores": scores, "pinyin": py}
+
+    @app.post("/api/italki/notes/pdf")
+    async def italki_notes_pdf(request: Request, lesson: str = Query("", max_length=120),
+                               concepts: bool = Query(True), dry_run: bool = Query(False)):
+        """The notes as a PDF (the raw request body): read with pdftotext's layout mode, which keeps pinyin
+        set above its hanzi on the line just before it, then made into cards as pasted notes are."""
+        data = await request.body()
+        if not data.startswith(b"%PDF") or len(data) > 20 * 2 ** 20:
+            raise HTTPException(400, "send a PDF (up to 20 MB) as the request body")
+        try:
+            text = await asyncio.to_thread(italki.pdf_text, data)
+        except (OSError, ValueError) as e:
+            raise HTTPException(400, f"couldn't read that PDF: {e}")
+        if not text.strip():
+            raise HTTPException(400, "no text in that PDF (a scan needs OCR first)")
+        return await import_notes(request, LessonNotesIn(text=text[:50_000], lesson=lesson, concepts=concepts,
+                                                         dry_run=dry_run))
+
+    async def import_notes(request: Request, body: LessonNotesIn) -> dict:
+        user = request.state.user
+        parsed = italki.parse_notes(body.text)
+        vdeck = store.deck_by_name(ITALKI_VOCAB, user)
+        cdeck = store.deck_by_name(ITALKI_CONCEPTS, user)
+        vocab = italki.dedupe(parsed.vocab, store.deck_fronts(vdeck, user) if vdeck else set())
+        concepts: list[tuple[str, str]] = []
+        note = ""
+        if body.concepts and settings.curator_enabled:
+            try:
+                made = await italki.concepts_from(request.app.state.client, settings_for(user), body.text)
+            except httpx.HTTPError as e:
+                made, note = [], f"no concept cards: the LLM didn't answer ({type(e).__name__})"
+            known = {italki.key(f) for f in (store.deck_fronts(cdeck, user) if cdeck else set())}
+            for f, b in made:
+                if italki.key(f) not in known:
+                    known.add(italki.key(f))
+                    concepts.append((f, b))
+        elif body.concepts:
+            note = "no concept cards: the LLM isn't set up"
+        out = {
+            "vocab": [{"hanzi": v.hanzi, "pinyin": v.pinyin, "english": v.english} for v in vocab],
+            "concepts": [{"front": f, "back": b} for f, b in concepts],
+            "skipped": len(parsed.vocab) - len(vocab), "unread_lines": parsed.other[:40],
+        }
+        if note:
+            out["note"] = note
+        if body.dry_run:
+            return out
+        if vocab:
+            vdeck = vdeck or store.add_deck(ITALKI_VOCAB, user, source="italki")
+            store.add_flashcards(vdeck, [v.card() for v in vocab], user)
+        if concepts:
+            cdeck = cdeck or store.add_deck(ITALKI_CONCEPTS, user, source="italki")
+            store.add_flashcards(cdeck, concepts, user)
+        out["id"] = store.add_lesson_notes(body.text, user, "italki", body.lesson.strip(), len(vocab), len(concepts))
+        return out
+
+    @app.get("/api/italki/notes")
+    async def italki_notes_list(request: Request, limit: int = Query(20, ge=1, le=200)):
+        """The notes kept so far, newest first (text cut to a preview)."""
+        rows = store.lesson_notes(request.state.user, "italki", limit)
+        for r in rows:
+            r["preview"] = r.pop("text")[:300]
+        return {"notes": rows}
+
+    @app.get("/api/italki/notes/{note_id}")
+    async def italki_note(request: Request, note_id: int):
+        row = store.lesson_note(note_id, request.state.user)
+        if not row or row["source"] != "italki":
+            raise HTTPException(404, "no such notes")
+        return row
 
     @app.post("/api/todo/from-card")
     async def todo_from_card(request: Request, body: CardToTodo):

@@ -55,14 +55,15 @@ DEFAULT_WEIGHTS = {
     "flashcard": 3,
     "geoquiz": 1,
     "mylab": 3,
+    "focus": 4,
 }
 
 # Kinds shown at most this many times per feed load. The feed is a break,
 # not a work queue.
-MAX_PER_LOAD = {"job": 1, "skill": 1, "telemetry": 1, "home": 1, "recall": 1, "todo": 1, "career": 1, "kquiz": 1, "trivia": 2, "session": 2, "exercise": 1, "recommend": 1, "flashcard": 2, "geoquiz": 2, "mylab": 2}
+MAX_PER_LOAD = {"job": 1, "skill": 1, "telemetry": 1, "home": 1, "recall": 1, "todo": 1, "career": 1, "kquiz": 1, "trivia": 2, "session": 2, "exercise": 1, "recommend": 1, "flashcard": 2, "geoquiz": 2, "mylab": 2, "focus": 2}
 
 # Cards whose text is kept when you open or play them, to quiz you on later.
-RECALL_KINDS = frozenset({"wikipedia", "news", "homelab", "language", "video", "infosec", "bite", "mylab"})
+RECALL_KINDS = frozenset({"wikipedia", "news", "homelab", "language", "video", "infosec", "bite", "mylab", "focus"})
 
 # Per-person preferences, keyed by Zitadel sub: what someone reads in, their interests, what they're
 # learning, careers they're exploring. They're personal, so they never live in this (public) repo: they
@@ -104,11 +105,12 @@ def parse_user_prefs(raw: str, path: str = "") -> dict[str, dict]:
     return prefs
 
 
-# Kinds only the owner sees: they read the owner's own services (jobs, lists, the lab).
-OWNER_ONLY_KINDS = frozenset({"job", "skill", "todo", "telemetry", "session", "exercise", "recommend", "mylab"})
+# Kinds only the owner sees: they read the owner's own services (lists, the lab, skill gaps).
+# Job cards are everyone's: each person's come from their own job search, if they have one.
+OWNER_ONLY_KINDS = frozenset({"skill", "todo", "telemetry", "session", "exercise", "recommend", "mylab"})
 
 # Kinds whose titles never go to the LLM as evidence of what you like.
-UNCURATED_KINDS = frozenset({"job", "skill", "telemetry", "home", "math", "recall", "todo", "trivia", "session", "exercise", "geoquiz", "mylab"})
+UNCURATED_KINDS = frozenset({"job", "skill", "telemetry", "home", "math", "recall", "todo", "trivia", "session", "exercise", "geoquiz", "mylab", "focus"})
 
 KINDS = tuple(DEFAULT_WEIGHTS)
 
@@ -278,6 +280,11 @@ class Settings:
     llm_url: str = ""
     llm_key: str = ""
     llm_model: str = "fast-haiku"
+    # iFlytek pronunciation assessment, for the Mandarin tone check (app/ise.py). Empty: no tone check.
+    ise_app_id: str = ""
+    ise_api_key: str = ""
+    ise_api_secret: str = ""
+    ise_host: str = "ise-api-sg.xf-yun.com"
     curator_profile: str = DEFAULT_PROFILE
     curator_channels: list[str] = field(default_factory=list)
     language_channels: list[str] = field(default_factory=list)
@@ -315,6 +322,10 @@ class Settings:
     jobs: Service = field(default_factory=Service)
     jobs_token: str = ""
     jobs_min_score: int = 70
+    # Whose job search to read: "" is the owner's (the service token's own
+    # tenant); anyone else's sub goes as X-On-Behalf-Of, and the jobs service
+    # answers 403 for someone with no job search there.
+    jobs_on_behalf: str = ""
 
     # Grafana on the telemetry LXC (alerts, and Prometheus through its datasource proxy).
     grafana: Service = field(default_factory=Service)
@@ -414,6 +425,10 @@ class Settings:
             llm_url=_strip(_env("LLM_URL")),
             llm_key=_env("LLM_KEY"),
             llm_model=_env("LLM_MODEL", "fast-haiku"),
+            ise_app_id=_env("ISE_APP_ID"),
+            ise_api_key=_env("ISE_API_KEY"),
+            ise_api_secret=_env("ISE_API_SECRET"),
+            ise_host=_env("ISE_HOST", "ise-api-sg.xf-yun.com"),
             curator_profile=_env("CURATOR_PROFILE", DEFAULT_PROFILE),
             curator_channels=parse_list(_env("CURATOR_CHANNELS")),
             language_channels=parse_list(_env("LANGUAGE_CHANNELS")),
